@@ -1,0 +1,10 @@
+# --- Claude dev team kit ---
+.env
+.env.*
+!.env.example
+secrets/
+.claude/settings.local.json
+.claude/logs/
+.playwright-mcp/
+test-results/
+playwright-report/

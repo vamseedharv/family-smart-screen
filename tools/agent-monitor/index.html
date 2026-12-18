@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Monitor</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --line: #2a2f3a;
+    --text: #e6e8ec; --muted: #8b93a3; --run: #3ecf8e; --idle: #e5b54a;
+    --done: #6c8cff; --stop: #e5636b; --accent: #9aa7ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px;
+    border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 5; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .meta { color: var(--muted); font-size: 13px; }
+  header .spacer { flex: 1; }
+  .pulse { width: 9px; height: 9px; border-radius: 50%; background: var(--run); display: inline-block; }
+  .pulse.live { animation: p 1.6s infinite; }
+  .pulse.err { background: var(--stop); }
+  @keyframes p { 50% { opacity: .25; } }
+  button, select { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 10px; font: inherit; font-size: 13px; cursor: pointer; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 360px; gap: 18px; padding: 18px 22px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); gap: 10px; margin-bottom: 16px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+  .kpi .v { font-size: 24px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .kpi .l { color: var(--muted); font-size: 12px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+    margin: 18px 0 8px; font-weight: 600; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .roster { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .role { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+    display: flex; flex-direction: column; gap: 2px; }
+  .role .n { font-weight: 600; font-size: 13px; }
+  .role .s { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .running { background: var(--run); } .idle { background: var(--idle); }
+  .done { background: var(--done); } .stopped { background: var(--stop); } .none { background: #444; }
+  .running.dot { animation: p 1.6s infinite; }
+  .timeline { position: relative; }
+  .tl-row { display: grid; grid-template-columns: 210px 1fr; align-items: center; gap: 8px; height: 22px; }
+  .tl-row .lab { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tl-track { position: relative; height: 12px; background: var(--panel2); border-radius: 4px; }
+  .tl-bar { position: absolute; top: 0; height: 12px; border-radius: 4px; min-width: 3px; opacity: .9; }
+  .tl-axis { display: grid; grid-template-columns: 210px 1fr; gap: 8px; font-size: 11px; color: var(--muted); }
+  .tl-axis div:last-child { display: flex; justify-content: space-between; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px;
+    border-left: 3px solid var(--line); }
+  .card.st-running { border-left-color: var(--run); } .card.st-idle { border-left-color: var(--idle); }
+  .card.st-done { border-left-color: var(--done); } .card.st-stopped { border-left-color: var(--stop); }
+  .card .top { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .card .type { font-weight: 650; }
+  .card .desc { color: var(--text); margin: 2px 0 6px; }
+  .tag { font-size: 11px; padding: 1px 7px; border-radius: 10px; background: var(--panel2); color: var(--muted);
+    border: 1px solid var(--line); white-space: nowrap; }
+  .stats { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  .acts { list-style: none; margin: 0; padding: 0; font-size: 12.5px; }
+  .acts li { display: grid; grid-template-columns: 52px 58px 1fr; gap: 6px; padding: 2px 0;
+    border-top: 1px dashed #232833; }
+  .acts .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .acts .k { color: var(--accent); }
+  .acts .d { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .acts li.says .k { color: var(--run); }
+  .acts li.says .d { font-family: inherit; white-space: normal; }
+  details { margin-top: 6px; font-size: 12.5px; }
+  details summary { cursor: pointer; color: var(--muted); }
+  details p { white-space: pre-wrap; margin: 6px 0 0; color: #cfd3da; max-height: 220px; overflow: auto; }
+  .list { list-style: none; margin: 0; padding: 0; font-size: 13px; }
+  .list li { padding: 5px 0; border-top: 1px solid var(--line); display: flex; gap: 8px; justify-content: space-between; }
+  .list li:first-child { border-top: 0; }
+  .list .p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .ok { color: var(--run); } .warn { color: var(--idle); } .bad { color: var(--stop); }
+  .filters { display: flex; gap: 6px; margin: 0 0 10px; flex-wrap: wrap; }
+  .filters button.on { border-color: var(--accent); color: var(--accent); }
+  .empty { color: var(--muted); padding: 20px; text-align: center; }
+</style>
+</head>
+<body>
+<header>
+  <span id="pulse" class="pulse live"></span>
+  <h1>Agent Monitor · <span id="repo"></span></h1>
+  <span class="meta" id="branch"></span>
+  <span class="spacer"></span>
+  <span class="meta" id="updated">loading…</span>
+  <select id="interval" title="Refresh interval">
+    <option value="3000">3 s</option><option value="5000" selected>5 s</option>
+    <option value="15000">15 s</option><option value="0">paused</option>
+  </select>
+  <button id="refresh">Refresh</button>
+</header>
+<main>
+  <section>
+    <div class="kpis" id="kpis"></div>
+    <h2>Team roster</h2>
+    <div class="roster" id="roster"></div>
+    <h2>Timeline (last <span id="tlspan"></span>)</h2>
+    <div class="panel timeline" id="timeline"></div>
+    <h2>Agents</h2>
+    <div class="filters" id="filters"></div>
+    <div class="cards" id="cards"></div>
+  </section>
+  <aside>
+    <h2>Approval gates</h2>
+    <div class="panel"><ul class="list" id="gates"></ul></div>
+    <h2>Sessions</h2>
+    <div class="panel"><ul class="list" id="sessions"></ul></div>
+    <h2>Open bugs</h2>
+    <div class="panel"><ul class="list" id="bugs"></ul></div>
+    <h2>Recently changed files</h2>
+    <div class="panel"><ul class="list" id="files"></ul></div>
+    <h2>Recent commits</h2>
+    <div class="panel"><ul class="list" id="commits"></ul></div>
+  </aside>
+</main>
+<script>
+const ROLES = ["product-owner","solution-architect","backend-engineer","frontend-engineer",
+  "qa-engineer","uat-specialist","security-reviewer","devops-engineer"];
+const COLORS = { running: "var(--run)", idle: "var(--idle)", done: "var(--done)", stopped: "var(--stop)" };
+let filter = "all", timer = null, last = null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const clock = (t) => t ? new Date(t * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
+function ago(t, now) {
+  if (!t) return "—";
+  const s = Math.max(0, now - t);
+  if (s < 60) return Math.round(s) + "s ago";
+  if (s < 3600) return Math.round(s / 60) + "m ago";
+  if (s < 86400) return (s / 3600).toFixed(1) + "h ago";
+  return Math.round(s / 86400) + "d ago";
+}
+function dur(a, b) {
+  if (!a || !b) return "—";
+  const m = Math.round((b - a) / 60);
+  return m < 60 ? m + "m" : Math.floor(m / 60) + "h " + (m % 60) + "m";
+}
+const fmtK = (n) => n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n);
+
+function render(d) {
+  const now = d.now, A = d.agents;
+  $("repo").textContent = d.repo_name;
+  $("branch").textContent = `⎇ ${d.repo.branch} · ${d.repo.changed} uncommitted changes`;
+  $("updated").textContent = "updated " + new Date(now * 1000).toLocaleTimeString();
+  const count = (s) => A.filter((a) => a.status === s).length;
+  const openBugs = Object.values(d.repo.open_bugs).reduce((x, y) => x + y, 0);
+  const activeSessions = d.sessions.filter((s) => s.active).length;
+  $("kpis").innerHTML = [
+    ["Running", count("running"), "ok"], ["Idle / no update", count("idle"), "warn"],
+    ["Done", count("done"), ""], ["Stopped", count("stopped"), count("stopped") ? "bad" : ""],
+    ["Active sessions", activeSessions + " / " + d.sessions.length, ""],
+    ["Open bugs", openBugs, openBugs ? "bad" : "ok"],
+  ].map(([l, v, c]) => `<div class="kpi"><div class="v ${c}">${v}</div><div class="l">${l}</div></div>`).join("");
+
+  $("roster").innerHTML = ROLES.map((r) => {
+    const mine = A.filter((a) => a.type === r);
+    const cur = mine.find((a) => a.status === "running") || mine.find((a) => a.status === "idle") || mine[0];
+    const st = cur ? cur.status : "none";
+    const txt = cur ? `${st} · ${cur.description}` : "not started";
+    return `<div class="role" title="${esc(txt)}"><span class="n"><span class="dot ${st}"></span>${r}</span>
+      <span class="s">${esc(txt)}</span><span class="s">${mine.length} run(s)${cur ? " · " + ago(cur.last, now) : ""}</span></div>`;
+  }).join("");
+
+  // timeline
+  const withTimes = A.filter((a) => a.first);
+  if (withTimes.length) {
+    const start = Math.min(...withTimes.map((a) => a.first)), end = now, span = Math.max(60, end - start);
+    $("tlspan").textContent = dur(start, end);
+    const rows = [...withTimes].sort((a, b) => a.first - b.first).map((a) => {
+      const l = ((a.first - start) / span) * 100;
+      const stop = a.status === "running" ? now : (a.last || a.first);
+      const w = Math.max(0.4, ((stop - a.first) / span) * 100);
+      return `<div class="tl-row"><div class="lab" title="${esc(a.description)}">${esc(a.type)} · ${esc(a.description)}</div>
+        <div class="tl-track"><div class="tl-bar" style="left:${l}%;width:${w}%;background:${COLORS[a.status]}"
+        title="${esc(a.description)} — ${clock(a.first)}–${clock(stop)} (${dur(a.first, stop)})"></div></div></div>`;
+    }).join("");
+    $("timeline").innerHTML = rows + `<div class="tl-axis"><div></div><div><span>${clock(start)}</span><span>${clock((start + end) / 2)}</span><span>now ${clock(end)}</span></div></div>`;
+  } else { $("timeline").innerHTML = `<div class="empty">No sub-agents yet.</div>`; }
+
+  // filters
+  const opts = ["all", "running", "idle", "done", "stopped"];
+  $("filters").innerHTML = opts.map((o) => `<button data-f="${o}" class="${o === filter ? "on" : ""}">${o} (${o === "all" ? A.length : count(o)})</button>`).join("");
+  $("filters").querySelectorAll("button").forEach((b) => b.onclick = () => { filter = b.dataset.f; render(last); });
+
+  const order = { running: 0, idle: 1, stopped: 2, done: 3 };
+  const shown = A.filter((a) => filter === "all" || a.status === filter)
+    .sort((a, b) => order[a.status] - order[b.status] || (b.last || 0) - (a.last || 0));
+  const open = new Set([...document.querySelectorAll("details[open]")].map((x) => x.dataset.k));
+  $("cards").innerHTML = shown.length ? shown.map((a) => `
+    <div class="card st-${a.status}">
+      <div class="top"><span class="type"><span class="dot ${a.status}"></span>${esc(a.type)}</span>
+        <span class="tag">${a.status} · ${ago(a.last, now)}</span></div>
+      <div class="desc">${esc(a.description)}</div>
+      <div class="stats"><span class="tag">${esc((a.model || "").replace("claude-", ""))}</span>
+        <span class="tag">${esc(a.session)}</span>
+        <span class="tag">⏱ ${dur(a.first, a.status === "running" ? now : a.last)}</span>
+        <span class="tag">🔧 ${a.tools} tools</span><span class="tag">✎ ${fmtK(a.tokens_out)} out tok</span>
+        ${Object.entries(a.tool_counts).slice(0, 4).map(([k, v]) => `<span class="tag">${esc(k)} ${v}</span>`).join("")}</div>
+      <ul class="acts">${a.actions.slice(0, 6).map((x) => `<li class="${x.tool === "says" ? "says" : ""}"><span class="t">${clock(x.t)}</span>
+        <span class="k">${esc(x.tool)}</span><span class="d" title="${esc(x.detail)}">${esc(x.detail)}</span></li>`).join("") || `<li><span></span><span></span><span class="muted">no activity yet</span></li>`}</ul>
+      ${a.last_text ? `<details data-k="m-${a.id}" ${open.has("m-" + a.id) ? "open" : ""}><summary>Latest message</summary><p>${esc(a.last_text)}</p></details>` : ""}
+      <details data-k="p-${a.id}" ${open.has("p-" + a.id) ? "open" : ""}><summary>Assignment</summary><p>${esc(a.prompt)}</p></details>
+    </div>`).join("") : `<div class="empty">No agents match “${filter}”.</div>`;
+
+  $("gates").innerHTML = d.repo.gates.map((g) => `<li><span><b>${esc(g.gate)}</b> <span class="muted">${esc(g.meaning)}</span></span>
+    <span class="${/approved/i.test(g.status) ? "ok" : "warn"}">${esc(g.status)}${g.date ? " · " + esc(g.date) : ""}</span></li>`).join("") || `<li class="muted">docs/approvals.md not found</li>`;
+  $("sessions").innerHTML = d.sessions.map((s) => `<li><span><span class="dot ${s.active ? "running" : "none"}"></span>${esc(s.title)}
+    <span class="muted"> · ${s.subagents} sub-agents</span></span><span class="muted">${ago(s.last, now)}</span></li>`).join("");
+  $("bugs").innerHTML = d.repo.bugs.length ? d.repo.bugs.map((b) => `<li><span class="p" title="${esc(b.title)}">${esc(b.title)}</span>
+    <span class="${/critical|high/i.test(b.severity) ? "bad" : "warn"}">${esc(b.severity)} · ${esc(b.status)}</span></li>`).join("") : `<li class="ok">No bugs filed</li>`;
+  $("files").innerHTML = d.repo.recent_files.map((f) => `<li><span class="p" title="${esc(f.path)}">${esc(f.path)}</span><span class="muted">${ago(f.t, now)}</span></li>`).join("");
+  $("commits").innerHTML = d.repo.commits.length ? d.repo.commits.map((c) => `<li><span class="p">${esc(c)}</span></li>`).join("") : `<li class="muted">No commits on this branch yet</li>`;
+}
+
+async function tick() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    last = await r.json(); render(last);
+    $("pulse").className = "pulse live";
+  } catch (e) {
+    $("pulse").className = "pulse err"; $("updated").textContent = "server unreachable";
+  }
+}
+function schedule() {
+  clearInterval(timer);
+  const ms = +$("interval").value;
+  if (ms) timer = setInterval(tick, ms);
+}
+$("interval").onchange = schedule;
+$("refresh").onclick = tick;
+tick(); schedule();
+</script>
+</body>
+</html>

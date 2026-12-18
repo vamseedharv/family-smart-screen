@@ -1,0 +1,19 @@
+# Ollama runtime, installed by scripts/install.sh from a pinned, SHA-256-verified release
+# (scripts/models.lock; never `curl | sh`; ADR-018, ADR-025, SEC-30). Optional: the backend runs
+# without it. The security-relevant settings are repeated in ollama.service.d/override.conf so
+# they also hold if someone installs Ollama another way and ships their own base unit.
+[Unit]
+Description=Ollama (local LLM runtime, loopback only)
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ollama
+Group=ollama
+ExecStart=/usr/local/bin/ollama serve
+Restart=always
+RestartSec=3
+Environment=HOME=/var/lib/ollama
+StateDirectory=ollama
+StateDirectoryMode=0700

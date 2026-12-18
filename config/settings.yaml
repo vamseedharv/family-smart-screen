@@ -1,0 +1,44 @@
+# Device defaults: layer 2 of the configuration (ADR-009).
+# Precedence: code defaults < this file < DB (admin-editable keys) < environment (FC_<SECTION>__<KEY>).
+# Unknown keys are a startup error. Secrets never go here: they live only in the environment (.env).
+# Owner: backend-engineer (schema in backend/config/). devops-engineer requests hardware.* changes.
+
+timezone: Asia/Kolkata           # IANA name (env: FC_TIMEZONE)
+ui_language: en                  # en | ta | te
+elder_mode: false
+
+hardware:
+  profile: mock          # mock | pi   (env override: FC_HARDWARE__PROFILE)
+  debounce_ms: 50                  # same-button presses closer than this are dropped (SEC-39)
+  long_press_ms: 2000              # hold time for a long press
+  max_button_events_per_second: 5  # SEC-39
+  pins:                            # BCM numbers, Pi profile only; null = not fitted
+    snooze_done: 17
+    mode: 27
+    mute: null
+    ask: null
+    pir: null
+
+modes:
+  inactivity_timeout_minutes: 30   # env override: FC_MODES__INACTIVITY_TIMEOUT_MINUTES
+
+slideshow:
+  interval_seconds: 10
+  shuffle: true
+  show_quote: false
+
+llm:
+  ollama_model: gemma3:1b          # loopback Ollama only (FC_OLLAMA_URL)
+  probe_interval_seconds: 15
+
+# Cloud integrations C1-C8 (ADR-011, ADR-028 D7). All off; none has an adapter until the human approves it.
+# Setting true without an approved adapter logs "integration <name> not available" and stays disabled.
+integrations:
+  google_photos: { enabled: false }
+  google_drive: { enabled: false }
+  youtube: { enabled: false }
+  spotify: { enabled: false }
+  youtube_music: { enabled: false }
+  weather: { enabled: false }
+  cloud_tts: { enabled: false }
+  claude: { enabled: false }

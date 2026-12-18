@@ -1,0 +1,261 @@
+# Family Companion CI (ADR-015, ADR-025). Every job runs the SAME commands as local development:
+# the quality gates come verbatim from .claude/quality-gates.txt (single source of truth).
+# Nothing here deploys, publishes or pushes. Third-party actions are pinned to commit SHAs
+# (SEC-32); Dependabot (.github/dependabot.yml) proposes updates as reviewable PRs.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.13"
+  NODE_VERSION: "24"
+  UV_FROZEN: "1"
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+
+jobs:
+  # ---------------------------------------------------------------------------------------
+  # lint -> type-check -> unit -> integration -> offline -> security tests -> build
+  # (whatever .claude/quality-gates.txt lists, in order, failing fast)
+  # ---------------------------------------------------------------------------------------
+  gates:
+    name: gates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies (frozen)
+        run: |
+          uv sync --frozen
+          npm --prefix frontend ci
+      - name: Quality gates
+        run: bash scripts/ci/run-gates.sh
+      - name: Offline suite (no non-loopback sockets, NFR-08)
+        run: uv run --frozen python -m pytest -q -p no:cacheprovider -m offline backend/tests tests/integration
+      - name: Security suite (SEC-40)
+        run: uv run --frozen python -m pytest -q -p no:cacheprovider -m security backend/tests
+      - name: Script tests (installer, kiosk launcher, repo lint)
+        run: bash scripts/ci/run-pinned.sh scripts/ci/requirements/pytest.txt python -m pytest -c scripts/tests/pytest.ini scripts/tests -q
+      - name: PowerShell scripts parse
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bad = 0
+          Get-ChildItem scripts -Recurse -Filter *.ps1 | ForEach-Object {
+            $errs = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
+            if ($errs) { $errs | ForEach-Object { Write-Error "$($_.Extent.File):$($_.Extent.StartLineNumber) $($_.Message)" }; $bad = 1 }
+          }
+          exit $bad
+
+  # NFR-13: Python must also pass on aarch64. GitHub's free arm64 runners exist for public repos only.
+  gates-aarch64:
+    name: gates (aarch64)
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      UV_PYTHON: "3.11" # the Pi runs Bookworm's Python 3.11 (the floor)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: |
+          uv sync --frozen
+          npm --prefix frontend ci
+      - run: bash scripts/ci/run-gates.sh
+
+  # ---------------------------------------------------------------------------------------
+  # E2E smoke (Playwright, backend in mock hardware mode). Skipped until tests/e2e exists.
+  # ---------------------------------------------------------------------------------------
+  e2e-smoke:
+    name: e2e smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: gates
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Detect E2E suite
+        id: e2e
+        run: |
+          if [ -f tests/e2e/package.json ]; then echo "present=true" >>"$GITHUB_OUTPUT"; else echo "present=false" >>"$GITHUB_OUTPUT"; echo "tests/e2e not present yet; skipping"; fi
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        if: steps.e2e.outputs.present == 'true'
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.e2e.outputs.present == 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install and run
+        if: steps.e2e.outputs.present == 'true'
+        run: |
+          uv sync --frozen
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+          npm --prefix tests/e2e ci
+          npx --prefix tests/e2e playwright install --with-deps chromium
+          npm --prefix tests/e2e test
+      - name: Upload Playwright report
+        if: always() && steps.e2e.outputs.present == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: playwright-report
+          path: |
+            tests/e2e/playwright-report/
+            tests/e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------------------
+  # API contract validity (the contract is frozen; changes need an ADR)
+  # ---------------------------------------------------------------------------------------
+  spec:
+    name: openapi spec
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Validate openapi.yaml
+        run: bash scripts/ci/run-pinned.sh scripts/ci/requirements/openapi-spec-validator.txt openapi-spec-validator docs/architecture/api/openapi.yaml
+      # Schemathesis against a running mock-profile backend joins here with the first routers (P1 backend).
+
+  # ---------------------------------------------------------------------------------------
+  # Security scans (SEC-32, SEC-40, ADR-025). Each step fails the job; no scan is advisory-only.
+  # ---------------------------------------------------------------------------------------
+  security:
+    name: security scans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0 # gitleaks scans the history
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: gitleaks (secrets, full history)
+        run: |
+          set -euo pipefail
+          url="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/gitleaks.tgz" "$url"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/gitleaks" && tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          "$RUNNER_TEMP/gitleaks/gitleaks" detect --source . --config .gitleaks.toml --redact --no-banner --verbose
+
+      - name: semgrep (SAST, ERROR severity fails)
+        run: |
+          bash scripts/ci/run-pinned.sh scripts/ci/requirements/semgrep.txt semgrep scan --metrics=off --error --severity ERROR \
+            --exclude node_modules --exclude .venv --exclude dist \
+            --config p/python --config p/fastapi --config p/typescript --config p/react --config p/secrets
+
+      - name: pip-audit (locked Python dependencies incl. all extras)
+        run: |
+          if [ ! -f uv.lock ]; then echo "uv.lock not present yet; skipping"; exit 0; fi
+          uv export --frozen --no-dev --all-extras --no-emit-project --format requirements-txt -o "$RUNNER_TEMP/requirements.txt"
+          ignore=()
+          if [ -f .github/security/pip-audit-ignore.txt ]; then
+            while read -r id _; do
+              case "$id" in ''|'#'*) continue ;; esac
+              ignore+=(--ignore-vuln "$id")
+            done < .github/security/pip-audit-ignore.txt
+          fi
+          bash scripts/ci/run-pinned.sh scripts/ci/requirements/pip-audit.txt pip-audit -r "$RUNNER_TEMP/requirements.txt" --disable-pip --no-deps --strict "${ignore[@]}"
+
+      - name: npm audit (frontend and e2e, production deps, High and above)
+        run: |
+          status=0
+          for dir in frontend tests/e2e; do
+            if [ -f "$dir/package-lock.json" ]; then
+              echo "::group::npm audit $dir"
+              npm --prefix "$dir" audit --omit=dev --audit-level=high || status=1
+              echo "::endgroup::"
+            else
+              echo "$dir/package-lock.json not present yet; skipping"
+            fi
+          done
+          exit $status
+
+  # ---------------------------------------------------------------------------------------
+  # Shell scripts, unit files, firewall rules (SEC-05, SEC-26, SEC-33)
+  # ---------------------------------------------------------------------------------------
+  ops:
+    name: shellcheck, systemd-analyze verify, nft check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: shellcheck (preinstalled on the runner)
+        run: |
+          shellcheck --version
+          find scripts .github -name '*.sh' -print0 | xargs -0 shellcheck -x --severity=style
+      - name: systemd-analyze verify (stubs the device paths on this throwaway runner)
+        run: bash scripts/ci/verify-units.sh --yes
+      - name: nftables ruleset syntax
+        run: |
+          sudo apt-get install -y --no-install-recommends nftables
+          sudo nft -c -f scripts/nftables/family-companion.nft
+      - name: Script and repo-lint tests (dry-run and DESTDIR modes)
+        run: bash scripts/ci/run-pinned.sh scripts/ci/requirements/pytest.txt python -m pytest -c scripts/tests/pytest.ini scripts/tests -q

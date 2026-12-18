@@ -1,0 +1,2 @@
+# Reviewed, dated exceptions for pip-audit (ADR-025). Format: <vulnerability-id>  # reason, reviewer, expiry
+# An entry without a written reason and an expiry date is rejected in review. Empty on purpose.

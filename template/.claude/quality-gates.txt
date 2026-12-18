@@ -1,0 +1,25 @@
+# Quality gates - one shell command per line (runs in Git Bash on Windows, bash elsewhere).
+# The TaskCompleted hook runs ALL of them; any non-zero exit blocks the task from completing.
+# solution-architect fills this in after choosing the stack. Keep total runtime under ~5 minutes
+# (put slow E2E suites in CI, not here). Lines starting with # are ignored.
+#
+# --- Examples: uncomment / adapt for your stack ---
+#
+# Node / TypeScript
+# npm run lint
+# npm run typecheck
+# npm test -- --run
+# npm run build
+#
+# Python
+# ruff check .
+# mypy src
+# python -m pytest -q
+#
+# .NET
+# dotnet build --nologo -warnaserror
+# dotnet test --nologo
+#
+# Java (Gradle / Maven)
+# ./gradlew check
+# mvn -q verify

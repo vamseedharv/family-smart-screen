@@ -1,0 +1,6 @@
+# QA suite style relaxations (owner: qa-engineer; announced to solution-architect, who owns the root gate config).
+# Black-box tests favour compound asserts with messages, local imports of optional helpers and long literal strings.
+extend = "../../pyproject.toml"
+
+[lint]
+extend-ignore = ["PT018", "E501", "PLC0415", "PT012", "SIM117"]

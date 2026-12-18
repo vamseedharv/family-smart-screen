@@ -1,0 +1,67 @@
+# Family Companion voice process (mic, wake word, VAD, STT). In P1 this is a STUB: it connects to
+# /internal/voice, logs "voice pipeline not enabled" and stays healthy without a microphone.
+# Runs as `fc-voice` (group audio only) with ONLY FC_INTERNAL_TOKEN (ADR-002, ADR-018, SEC-23/25/35).
+[Unit]
+Description=Family Companion voice (stub in P1)
+Documentation=file:///opt/family-companion/app/docs/architecture/ARCHITECTURE.md
+After=backend.service
+Wants=backend.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+WatchdogSec=30
+Restart=always
+RestartSec=2
+TimeoutStartSec=60
+User=fc-voice
+Group=fc-voice
+WorkingDirectory=/opt/family-companion/app
+# voice.env holds FC_INTERNAL_TOKEN and nothing else (never FC_SECRET_KEY).
+EnvironmentFile=/etc/family-companion/voice.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=HF_HUB_OFFLINE=1
+Environment=HF_HUB_DISABLE_TELEMETRY=1
+Environment=TRANSFORMERS_OFFLINE=1
+ExecStart=/opt/family-companion/venv/bin/python -m backend.services.voice
+
+# --- Sandbox (ADR-018) ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+# No ReadWritePaths on purpose: voice never writes anything (SEC-35a: no audio ever touches disk).
+InaccessiblePaths=-/var/lib/family-companion -/etc/family-companion/backend.env
+ProtectHome=yes
+PrivateTmp=yes
+# SEC-107: nothing writable at all, not even the private tmp dirs or shared memory (no audio on disk).
+ReadOnlyPaths=/tmp /var/tmp /dev/shm
+DevicePolicy=closed
+DeviceAllow=/dev/snd/* rw
+LimitCORE=0
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+KeyringMode=private
+UMask=0077
+# Permanent: voice can reach loopback only (it talks to ws://127.0.0.1:8000/internal/voice).
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

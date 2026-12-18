@@ -1,0 +1,5 @@
+# Personality templates, tones and LLM prompts (REQ section 5, ADR-024).
+# File-only content (ADR-009). Owner: backend-engineer; wording approved by product-owner,
+# child-safe prompt and output filter reviewed by security-reviewer.
+# Placeholder in the scaffold; populated from P3 (reminder templates) and P6 (LLM prompts).
+{}

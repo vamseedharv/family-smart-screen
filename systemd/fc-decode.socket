@@ -1,0 +1,20 @@
+# Socket activation for the isolated image decoder (ADR-022, DF-24, SEC-15). Used from P2:
+# install.sh installs the units but does not enable the socket until the worker exists.
+# The backend (`fc`) streams bytes in and receives re-encoded derivatives back; the worker
+# (`fc-decode`) never touches data, env files or the network.
+[Unit]
+Description=Family Companion image decode socket
+Documentation=file:///opt/family-companion/app/docs/architecture/adr/ADR-022-untrusted-file-ingest-and-uploads.md
+
+[Socket]
+# /run/family-companion is created by tmpfiles.d (0750 fc:fc).
+ListenStream=/run/family-companion/decode.sock
+SocketUser=fc
+SocketGroup=fc
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

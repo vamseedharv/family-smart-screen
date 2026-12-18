@@ -1,0 +1,77 @@
+# Family Companion backend: FastAPI under uvicorn, ONE worker (scheduler, mode state and speech
+# queue are in-process singletons; ADR-002). Runs as the unprivileged service user `fc` (ADR-018).
+# Layout on the device: code /opt/family-companion/app (root-owned), venv /opt/family-companion/venv,
+# secrets /etc/family-companion/backend.env (root:fc 0640), data /var/lib/family-companion (0700 fc).
+# Installed by scripts/install.sh. Hardening directives are reviewed by security-reviewer.
+[Unit]
+Description=Family Companion backend
+Documentation=file:///opt/family-companion/app/docs/architecture/ARCHITECTURE.md
+After=local-fs.target ollama.service
+Wants=ollama.service
+# NFR-05: never give up restarting.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+# The backend sends READY=1 once the HTTP server accepts connections, then WATCHDOG=1 at
+# WATCHDOG_USEC/2 (sdnotify; ADR-002). A hung event loop stops notifying and is restarted.
+NotifyAccess=main
+WatchdogSec=30
+Restart=always
+RestartSec=2
+TimeoutStartSec=90
+User=fc
+Group=fc
+WorkingDirectory=/opt/family-companion/app
+EnvironmentFile=/etc/family-companion/backend.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# SEC-31: library-internal model downloads fail closed.
+Environment=HF_HUB_OFFLINE=1
+Environment=HF_HUB_DISABLE_TELEMETRY=1
+Environment=TRANSFORMERS_OFFLINE=1
+# SEC-04: the bind address is fixed here (literal IPv4 loopback). Changing it needs the P11
+# LAN-bind work (PIN set, specific private IPv4), done in a drop-in, never by editing this line.
+ExecStart=/opt/family-companion/venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-server-header --no-proxy-headers --no-access-log --ws-max-size 65536 --limit-concurrency 64 --timeout-keep-alive 5
+
+# --- Sandbox (ADR-018) ---
+NoNewPrivileges=yes
+ProtectSystem=strict
+StateDirectory=family-companion
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/family-companion
+ProtectHome=yes
+PrivateTmp=yes
+# GPIO, audio and I2C are needed by the real hardware profile only; everything else is closed.
+DevicePolicy=closed
+DeviceAllow=/dev/gpiochip* rw
+DeviceAllow=/dev/snd/* rw
+DeviceAllow=/dev/i2c-* rw
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+KeyringMode=private
+UMask=0077
+# --- Kernel-level egress deny (SEC-25, second layer behind OutboundHttp) ---
+# Until an integration C1-C8 is approved the backend can only talk to loopback. An approval adds a
+# documented drop-in (ADR-018 amendment, DF-27); P11 adds the LAN ranges for phone replies.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target

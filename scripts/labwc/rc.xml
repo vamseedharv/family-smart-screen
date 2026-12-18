@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!--
+  labwc configuration for the kiosk user (ADR-019, SEC-26). Installed to
+  /etc/family-companion-kiosk/labwc/rc.xml and selected with `labwc -C`.
+
+  There is deliberately NO <default /> element in <keyboard> and <mouse>: that removes every
+  built-in keybind (no terminal, launcher, window switching, close, exit, VT switch) and the root
+  menu. Do not add keybinds here. A CI test fails if <default or <keybind appears in this file.
+-->
+<labwc_config>
+  <core>
+    <gap>0</gap>
+  </core>
+  <keyboard>
+    <repeatRate>25</repeatRate>
+    <repeatDelay>600</repeatDelay>
+  </keyboard>
+  <mouse>
+  </mouse>
+  <windowRules>
+    <windowRule identifier="*">
+      <serverDecoration>no</serverDecoration>
+    </windowRule>
+  </windowRules>
+</labwc_config>

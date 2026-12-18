@@ -1,0 +1,27 @@
+# Quality gates - one shell command per line (runs in Git Bash on Windows, bash elsewhere).
+# The TaskCompleted hook runs ALL of them from the repo root; any non-zero exit blocks the task.
+# Owner: solution-architect. Source: ARCHITECTURE section 9.4, ADR-015, ADR-028 D10. Lines starting with # are ignored.
+#
+# Each line starts with the same prefix because the hook runs every line in a fresh `bash -c`:
+#   - it APPENDS the dev-PC install dirs of Node (fnm) and uv to PATH, so tools already on PATH win and
+#     the line is harmless on Linux/macOS/CI where those dirs do not exist;
+#   - UV_CACHE_DIR=$HOME/.cache/uv lets uv inspect the Microsoft Store Python on the dev PC (it is uv's
+#     default location on Linux/macOS anyway).
+# Python tools run as `python -m` because Windows Application Control blocks the venv .exe launchers.
+# Excluded on purpose: hardware/models/device markers, E2E (CI and pre-Gate 2), CI scans (gitleaks etc.).
+#
+# Backend: lint, format, types
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; uv run --frozen ruff check .
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; uv run --frozen ruff format --check .
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; uv run --frozen python -m mypy backend
+# Backend + QA integration tests in ONE pytest process (non-loopback sockets blocked session-wide by pytest-socket).
+# This selection contains every `offline` and `security` test; the named runs `pytest -m offline` / `-m security`
+# stay the QA/US-001 acceptance commands and run in CI, but are not repeated here (each extra Python process
+# costs 1-2 min of start-up on the Windows dev PC, ADR-028 D10).
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; uv run --frozen python -m pytest -q -p no:cacheprovider -m "not hardware and not models and not device" backend/tests tests/integration
+# Frontend: lint (ESLint incl. react/no-danger + Prettier check), types (tsc -b), unit tests, then the production
+# build followed by test:dist (CSP / dev-surface check of frontend/dist, run with node directly to skip a second npm start-up)
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; npm --prefix frontend run lint
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; npm --prefix frontend run typecheck
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; npm --prefix frontend run test -- --run
+export PATH="$PATH:$HOME/AppData/Roaming/fnm/node-versions/v26.15.0/installation:$HOME/AppData/Local/Microsoft/WinGet/Packages/astral-sh.uv_Microsoft.Winget.Source_8wekyb3d8bbwe" UV_CACHE_DIR="$HOME/.cache/uv"; npm --prefix frontend run build && node frontend/scripts/check-dist.mjs

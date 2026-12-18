@@ -1,0 +1,46 @@
+# --- Claude dev team kit ---
+.env
+.env.*
+!.env.example
+secrets/
+.claude/settings.local.json
+.playwright-mcp/
+test-results/
+playwright-report/
+
+# --- Python (uv) ---
+.venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+
+# --- Node / frontend ---
+node_modules/
+frontend/dist/
+coverage/
+*.tsbuildinfo
+blob-report/
+
+# --- Runtime data (FC_DATA_DIR; never committed) ---
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# --- OS / editors ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# UAT environment data, pids and logs (scripts/dev/uat.ps1)
+.uat-data/

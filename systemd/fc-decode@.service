@@ -1,0 +1,52 @@
+# One short-lived decoder process per connection (ADR-022). Receives the file bytes on stdin
+# (the accepted socket), writes re-encoded derivatives to stdout. No filesystem, no network.
+[Unit]
+Description=Family Companion image decoder (%i)
+Documentation=file:///opt/family-companion/app/docs/architecture/adr/ADR-022-untrusted-file-ingest-and-uploads.md
+
+[Service]
+Type=simple
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=fc-decode
+Group=fc-decode
+WorkingDirectory=/
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# Entry point is owned by backend-engineer (US-012, P2); confirm the module name at that time.
+ExecStart=/opt/family-companion/venv/bin/python -m backend.services.photos.decode_worker
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+InaccessiblePaths=-/var/lib/family-companion -/etc/family-companion -/home -/root
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
+KeyringMode=private
+LimitCORE=0
+UMask=0077
+MemoryMax=768M
+CPUQuota=100%
+RuntimeMaxSec=30

@@ -1,0 +1,3271 @@
+openapi: 3.1.0
+info:
+  title: Family Companion API
+  version: 0.2.1
+  summary: Local-only REST + WebSocket contract between the Family Companion backend, the kiosk/admin SPA and voice.service.
+  description: |
+    Contract-first API for Family Companion (see docs/architecture/ARCHITECTURE.md §5 and ADR-005).
+
+    **Status**: Draft v0.2.1 (T6.1, 2026-12-10). It is frozen once approved at Gate 1. Changes then need an ADR
+    and must be announced to backend-engineer, frontend-engineer and qa-engineer.
+
+    **Changelog**
+    - 0.1.0 (T4, 2026-12-09): initial contract.
+    - 0.2.0 (T6, 2026-12-10): threat-model fixes before the freeze (THREAT-MODEL v0.1.1 §9.1/§10; ADR-017..ADR-026).
+      DF-19 default deny with explicit `x-auth: public`; DF-18/SEC-41 `/media` scheme `mediaSameOrigin` + content-hash `h`;
+      DF-20 `Pin` `^\d{6,8}$`, escalating lockout, first-run `POST /admin/pin/initial` (kiosk only, only while no PIN
+      exists) split from `PUT /admin/pin` (admin + current PIN); DF-21 `KioskReminderCreate` vs `AdminReminderCreate`
+      (`POST /admin/reminders`); DF-22 JSON-only (415 on every body-carrying operation); DF-23 `HealthPublic`;
+      SEC-21 dev-only operations require `kioskClient` and are unmounted outside dev; `uploadToken` + upload codes
+      (pending H-SEC-2); step-up (`x-step-up`, endpoint from P6); bounded Range on `/media/files`.
+      Aligned with PRD v0.4 / BACKLOG v0.3: A-22 reminder rules, A-23 LLM profile, A-24 lockout, A-25 upload types
+      JPEG/PNG/WebP (HEIC rejected with `upload.heic_not_supported`), US-085 upload-code block 5 min per address,
+      US-094 (admin PIN + kiosk admin session in P3).
+    - 0.2.1 (T6.1, 2026-12-10): pre-freeze cleanup for PRD v0.5 / BACKLOG v0.4 (A-26: kiosk Admin-mode screens ship in the
+      phase that first needs them; phone access to every `adminSession` operation arrives in P11 with LAN binding).
+      Member and reminder admin operations moved to P3; `adminListQuestions` to P7 (needed by the P7 review);
+      `adminRescanPhotos` to P3 (automatic rescans from P2 need no endpoint); `adminDiagnostics` accepts `kioskClient`
+      (loopback, metrics only) so P1 perf scripts work before admin sessions exist; `setMode` is `kioskClient` only
+      (A-21: phone admin never changes the kiosk mode); new `adminBulkPhotoAction` with step-up (SEC-11);
+      `adminPatchSettings` step-up keys (`x-step-up-keys`) and the C3-gated unrestricted video search key;
+      `uploadPhotos` per-file rejection semantics; story ids fixed.
+
+    **Phase markers**: each operation has `x-phase` (P1..P11, from REQ §11) and `x-stories` (backlog ids).
+    For `adminSession` operations, `x-phase` is when the operation ships for the kiosk Admin mode (PRD A-26); phone
+    access to all of them arrives in P11 with LAN binding (A-16). No `adminSession` operation ships before P3,
+    because the admin session itself ships in P3 (US-094).
+    Phase 1 (US-001..US-011) operations are fully specified. Later-phase operations are specified at the
+    path, parameter and schema level and may be refined (non-breaking) by the architect before their phase starts.
+
+    **Conventions**
+    - Base path `/api/v1`. JSON keys are snake_case. Timestamps are RFC 3339 UTC (`...Z`), wall-clock times are `HH:MM` local.
+    - Errors use RFC 9457 `application/problem+json` (schema `Problem`) with a stable machine `code`.
+    - Lists use `limit` (default 50, max 200) and `offset`, and return `total`. There are no unbounded lists.
+    - Commands are REST. The WebSocket `/ws` only pushes events (see `x-websocket` and `websocket-events.md`).
+    - Acknowledgement actions (done/dismiss) are idempotent. Snooze is de-duplicated by `request_id` for 60 s.
+
+    **Request trust rules (apply to EVERY request; ADR-017, threat model SEC-01/02/03/12/18/20)**
+    - **Host allow-list**: `Host` must be one of a configured constant set (`127.0.0.1:8000`, `localhost:8000`, plus the
+      configured LAN host from P11; `localhost:5173` only when `FC_ENV=dev`). Anything else returns 400 `request.bad_host`.
+      This defeats DNS rebinding.
+    - **Origin check**: state-changing requests (POST/PUT/PATCH/DELETE) and every WebSocket upgrade must carry an `Origin`
+      (or, for REST only, a `Referer`) in the configured allowed-origin set, else 403 `request.bad_origin`. Allowed origins
+      are **constants from config, never derived from the request's `Host`**.
+    - **JSON only**: request bodies on JSON operations must be `Content-Type: application/json` (`application/merge-patch+json`
+      where stated), else 415. This keeps the forced CORS preflight that the header-based defences rely on.
+      Multipart is accepted only where the operation declares it.
+    - **Limits**: JSON bodies ≤ 64 KB (413); uploads are streamed with per-file caps; no CORS headers are ever returned.
+    - **Client identity** comes from the TCP peer only (`--no-proxy-headers`; `X-Forwarded-For` is ignored).
+
+    **Auth: default deny** (ADR-014, ADR-017, SEC-02)
+    - Every operation declares a non-empty `security` **or** the explicit marker `x-auth: public`. An operation with neither
+      is a contract error. The route-inventory test fails the build if any implemented route has no declared scheme,
+      or if its runtime 401/403 behaviour differs from this file.
+    - `kioskClient`: loopback TCP peer + `X-FC-Client: kiosk` + Host/Origin rules. Not a secret.
+    - `adminSession`: cookie `fc_admin` from `POST /api/v1/admin/session` (PIN), plus header `X-FC-Client: admin` on
+      state-changing requests. Sensitive operations also need a recent step-up (`x-step-up: true`, 403 `auth.step_up_required`).
+    - `mediaSameOrigin` (only on `/media/*`, ADR-020): loopback peer + Host allow-list + `Sec-Fetch-Site: same-origin`
+      (or `none` for direct kiosk navigation). `<img>`/`<video>` cannot send custom headers, so this replaces `kioskClient`.
+      `/media` URLs also carry an unguessable content-hash query `h` that must match the stored file (wrong/missing → 404).
+    - `uploadToken` (P11; **pending human decision H-SEC-2**, recommended option A): cookie `fc_upload` from
+      `POST /api/v1/uploads/session` with a one-time code shown on the kiosk. If the human picks option B (no code),
+      `uploadPhotos` switches to `x-auth: public` and the code endpoints are dropped. Nothing else changes.
+    - Public (`x-auth: public`): `GET /health` (trimmed for non-loopback callers), `GET`/`POST /admin/session`, `POST /uploads/session`.
+    - Dev-only operations (`x-dev-only: true`) are **not mounted** unless `FC_ENV=dev` AND `hardware.profile=mock` AND the bind
+      is loopback AND not running under systemd. Even then they require `kioskClient`. In production they return 404.
+
+    **Cloud integrations C1..C8** are intentionally **absent** from `paths`. They need human approval
+    (docs/approvals.md) before any endpoint is designed. See `x-gated-integrations`.
+  license:
+    name: Proprietary (private household use)
+    identifier: LicenseRef-Private
+servers:
+  - url: http://127.0.0.1:8000
+    description: Device or dev backend (loopback; default binding)
+  - url: http://localhost:5173
+    description: Vite dev server (proxies /api, /ws, /media to :8000)
+  - url: http://{lan_host}:8000
+    description: LAN access for admin and phone upload (from P11, only once an admin PIN is set; A-16). Becomes https://{lan_host}:8443 if the human picks LAN HTTPS (H-SEC-1 option A, recommended; ADR-021).
+    variables:
+      lan_host:
+        default: family-companion.local
+
+tags:
+  - name: system
+    description: Health, capabilities, integrations status, state snapshot (P1)
+  - name: modes
+    description: Mode state machine (P1; ADR-006)
+  - name: settings
+    description: Effective non-secret settings (read P1; admin night settings P4 on the kiosk; other admin settings P11)
+  - name: dev
+    description: Dev-only hardware/clock simulator. Mounted only when FC_ENV=dev and hardware.profile=mock. Never in production.
+  - name: photos
+    description: Photo frame playlist, overlay data, hide (P2); manual rescan (P3, kiosk admin); focus (P10, kiosk admin); pending approval and USB import (P11)
+  - name: reminders
+    description: Reminder alerts and actions (P3); admin create/edit/cancel on the kiosk Admin mode (P3, A-26; phone P11); voice create/cancel (P5 via intents)
+  - name: members
+    description: Family members (read P3; admin CRUD on the kiosk Admin mode P3, A-26; phone P11)
+  - name: speech
+    description: Speech queue control (P3)
+  - name: night
+    description: Night mode state and controls (P4)
+  - name: voice
+    description: Ask / mute / volume controls (P5)
+  - name: assistant
+    description: Typed and voice questions to the local LLM (P6)
+  - name: quiz
+    description: Quiz sessions and leaderboard (P7); admin review of generated questions and schedules (P7, kiosk); question CRUD (P11)
+  - name: media
+    description: Approved video/music catalogue and local playback (P8/P9)
+  - name: admin
+    description: PIN, admin session and step-up (P3, US-094; step-up P6); kiosk Admin-mode screens ship in the phase that first needs them (A-26); phone access P11
+  - name: uploads
+    description: Phone upload page (P11, A-18)
+  - name: binary
+    description: Cached media files under /media (not JSON)
+
+security: []
+
+paths:
+  # ---------------------------------------------------------------- P1 system
+  /api/v1/health:
+    get:
+      tags: [system]
+      operationId: getHealth
+      summary: Liveness and subsystem health
+      description: |
+        Always returns 200 while the process can serve HTTP. Status is `degraded` when an optional subsystem is
+        missing or failing (e.g. no GPIO chip, Ollama stopped), so systemd and the kiosk never treat that as down.
+        Contains no secrets. Used by kiosk.sh readiness wait and systemd checks.
+        **Data minimisation (SEC-37)**: non-loopback callers without an admin session get only `HealthPublic {status}`.
+        The full `Health` body goes to loopback callers and admin sessions only.
+      x-auth: public
+      x-phase: P1
+      x-stories: [US-001, US-007, US-009, US-010]
+      responses:
+        '200':
+          description: Health report (full for loopback/admin; `{status}` only otherwise)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Health'
+                  - $ref: '#/components/schemas/HealthPublic'
+              examples:
+                lan:
+                  value: { status: ok }
+                dev:
+                  value:
+                    status: degraded
+                    version: 0.1.0
+                    boot_id: 7f1d6c2e-2b1c-4c0e-9d3a-0b6f2f1f4a10
+                    started_at: '2026-12-09T06:00:00Z'
+                    db: ok
+                    hardware_profile: mock
+                    subsystems: { buttons: ok, audio_out: ok, mic: absent, pir: absent, light: absent, display: ok, voice: absent, ollama: absent, scheduler: ok }
+                    integrations: { google_photos: disabled, google_drive: disabled, youtube: disabled, spotify: disabled, youtube_music: disabled, weather: disabled, cloud_tts: disabled, claude: disabled }
+
+  /api/v1/capabilities:
+    get:
+      tags: [system]
+      operationId: getCapabilities
+      summary: What the UI may show (delivered phase × approved × enabled × hardware present)
+      x-phase: P1
+      x-stories: [US-005, US-009, US-010]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200':
+          description: Capabilities
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Capabilities' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/integrations:
+    get:
+      tags: [system]
+      operationId: listIntegrations
+      summary: Status of the cloud integrations C1..C8 (all disabled by default)
+      x-phase: P1
+      x-stories: [US-010]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200':
+          description: Integration statuses
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/IntegrationStatus' }
+              example:
+                - { name: google_photos, approval_id: C1, status: disabled, available: false, reason: not_approved }
+                - { name: claude, approval_id: C8, status: disabled, available: false, reason: not_approved }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/state:
+    get:
+      tags: [system]
+      operationId: getStateSnapshot
+      summary: Same snapshot the WebSocket sends first on connect
+      description: Useful for tests and for clients that need state without a socket.
+      x-phase: P1
+      x-stories: [US-004]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200':
+          description: Current state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StateSnapshot' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- P1 modes
+  /api/v1/mode:
+    get:
+      tags: [modes]
+      operationId: getMode
+      summary: Current mode and return stack
+      x-phase: P1
+      x-stories: [US-005]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200':
+          description: Mode state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModeState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [modes]
+      operationId: setMode
+      summary: Request a mode change
+      description: |
+        Validated against the transition table (ADR-006). Publishes `mode.changed` within 100 ms on success.
+        Counts as user activity (resets the inactivity timer). `reminder_alert` cannot be requested directly
+        (only the reminder engine enters it) and returns 409.
+        `admin` (kiosk only, PRD A-21): entered from the kiosk by a 3 s long-press on the settings control; it is
+        not in the MODE cycle. Entering the mode needs no PIN: the admin screen shows the on-screen PIN pad and every
+        admin action still requires `adminSession`. Leaving kiosk admin (exit, inactivity, or a reminder alert that
+        pre-empts it) ends the kiosk admin session; after the alert is acknowledged the device goes to `photo_frame`.
+        Phone admin sessions never change the kiosk mode and never emit `mode.changed`: this operation is `kioskClient`
+        only (loopback), so a phone with an admin cookie gets 401 (PRD A-21). The kiosk in Admin mode still calls it as
+        `kioskClient`.
+      x-phase: P1
+      x-stories: [US-005, US-006]
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ModeChangeRequest' }
+            example: { mode: music, reason: touch }
+      responses:
+        '200':
+          description: Mode changed (or already in that mode; no event in that case)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModeState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/mode/cycle:
+    post:
+      tags: [modes]
+      operationId: cycleMode
+      summary: Advance photo_frame → music → video → ask (MODE button semantics)
+      description: Skips modes whose capability is absent. Ignored (409 `mode.cycle_blocked`) while a reminder alert is shown.
+      x-phase: P1
+      x-stories: [US-005, US-029]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '200':
+          description: New mode state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModeState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/mode/home:
+    post:
+      tags: [modes]
+      operationId: goHome
+      summary: Return to the base mode (photo_frame, or night inside the night window)
+      description: The always-visible Exit/Home control (FR-013). No-op if already in the base mode.
+      x-phase: P1
+      x-stories: [US-005, US-065, US-069]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '200':
+          description: New mode state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ModeState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  # ---------------------------------------------------------------- P1 settings
+  /api/v1/settings:
+    get:
+      tags: [settings]
+      operationId: getEffectiveSettings
+      summary: Effective non-secret settings needed by the UI
+      description: Merged view of code defaults < settings.yaml < DB < env (ADR-009). Secret-typed keys are never included.
+      x-phase: P1
+      x-stories: [US-001, US-006]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200':
+          description: Effective settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EffectiveSettings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- P1 dev simulator (dev only)
+  /api/v1/dev/sim/buttons/{button}:
+    post:
+      tags: [dev]
+      operationId: simPressButton
+      summary: Simulate a physical button press (mock profile only)
+      description: Produces exactly the same `button.pressed` event and handling as a real GPIO press.
+      x-phase: P1
+      x-stories: [US-009]
+      x-dev-only: true
+      security: [ { kioskClient: [] } ]
+      parameters:
+        - name: button
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ButtonId' }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                press: { $ref: '#/components/schemas/PressType' }
+      responses:
+        '202': { description: Press injected }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/dev/sim/sensors:
+    post:
+      tags: [dev]
+      operationId: simSensors
+      summary: Simulate PIR motion and/or ambient light level
+      x-phase: P1
+      x-stories: [US-009]
+      x-dev-only: true
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              minProperties: 1
+              properties:
+                pir_motion: { type: boolean }
+                light_lux: { type: number, minimum: 0, maximum: 100000 }
+      responses:
+        '202': { description: Sensor values injected }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/dev/sim/utterance:
+    post:
+      tags: [dev]
+      operationId: simUtterance
+      summary: Inject a transcript as if voice.service heard it (typed source)
+      x-phase: P5
+      x-stories: [US-042]
+      x-dev-only: true
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 500 }
+                lang: { $ref: '#/components/schemas/Language' }
+      responses:
+        '202': { description: Utterance injected }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/dev/sim/clock:
+    put:
+      tags: [dev]
+      operationId: simClock
+      summary: Shift the backend's notion of now (scheduler, inactivity, night window)
+      x-phase: P1
+      x-stories: [US-006]
+      x-dev-only: true
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                offset_seconds: { type: integer, description: 'Offset from real time; 0 resets.' }
+                set_to: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Effective simulated time
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [now]
+                properties:
+                  now: { type: string, format: date-time }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/dev/sim/media-playing:
+    put:
+      tags: [dev]
+      operationId: simMediaPlaying
+      summary: Test hook for "media actively playing" (counts as activity; PRD A-19) until P8/P9 ship real playback
+      x-phase: P1
+      x-stories: [US-006]
+      x-dev-only: true
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [playing]
+              properties:
+                playing: { type: boolean }
+      responses:
+        '204': { description: Flag set }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  # ---------------------------------------------------------------- P2 photos
+  /api/v1/photos/playlist:
+    get:
+      tags: [photos]
+      operationId: getPhotoPlaylist
+      summary: Ordered upcoming slides (weights, shuffle, date rules applied server-side)
+      x-phase: P2
+      x-stories: [US-013, US-018]
+      security: [ { kioskClient: [] } ]
+      parameters:
+        - name: orientation
+          in: query
+          required: true
+          schema: { $ref: '#/components/schemas/Orientation' }
+        - { $ref: '#/components/parameters/Limit' }
+        - name: category
+          in: query
+          description: Restrict to a category (e.g. "Show birthday photos").
+          schema: { type: string, maxLength: 64 }
+      responses:
+        '200':
+          description: Playlist
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PhotoPlaylist' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/photos/{photo_id}/hide:
+    post:
+      tags: [photos]
+      operationId: hidePhoto
+      summary: Hide this photo from the slideshow (kiosk; unhide is admin)
+      x-phase: P2
+      x-stories: [US-021]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/PhotoId' } ]
+      responses:
+        '200':
+          description: Photo hidden (idempotent)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Photo' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/overlay:
+    get:
+      tags: [photos]
+      operationId: getOverlay
+      summary: Overlay content for today (greetings, quote/joke, today's reminders). Clock is rendered client-side.
+      x-phase: P2
+      x-stories: [US-017, US-019, US-020, US-033]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '200':
+          description: Overlay
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Overlay' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /media/photos/{photo_id}/{variant}:
+    get:
+      tags: [binary]
+      operationId: getPhotoVariant
+      summary: Cached photo derivative (ID-based; no client paths)
+      description: Never public, including on the LAN from P11 (SEC-41). Content type is fixed from the DB, never sniffed.
+      x-phase: P2
+      x-stories: [US-012, US-014, US-073]
+      security: [ { mediaSameOrigin: [] }, { adminSession: [] } ]
+      parameters:
+        - { $ref: '#/components/parameters/PhotoId' }
+        - { $ref: '#/components/parameters/MediaHash' }
+        - name: variant
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [screen, thumb, blur, focus_landscape, focus_portrait]
+      responses:
+        '200':
+          description: Image bytes (long Cache-Control; immutable because the URL carries the content hash)
+          content:
+            image/jpeg: { schema: { type: string, contentMediaType: image/jpeg } }
+            image/webp: { schema: { type: string, contentMediaType: image/webp } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /media/members/{member_id}/photo:
+    get:
+      tags: [binary]
+      operationId: getMemberPhoto
+      summary: Member portrait used on reminder alerts
+      description: Never public (SEC-41, ADR-020). Content type fixed from the DB.
+      x-phase: P3
+      x-stories: [US-024]
+      security: [ { mediaSameOrigin: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/MemberId' }, { $ref: '#/components/parameters/MediaHash' } ]
+      responses:
+        '200':
+          description: Image bytes
+          content:
+            image/jpeg: { schema: { type: string, contentMediaType: image/jpeg } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  # ---------------------------------------------------------------- P3 members / reminders
+  /api/v1/members:
+    get:
+      tags: [members]
+      operationId: listMembers
+      summary: Family members (for Who pickers and alerts)
+      x-phase: P3
+      x-stories: [US-024, US-030]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Offset' } ]
+      responses:
+        '200':
+          description: Page of members
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemberPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/members/{member_id}:
+    get:
+      tags: [members]
+      operationId: getMember
+      x-phase: P3
+      x-stories: [US-024]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/MemberId' } ]
+      responses:
+        '200':
+          description: Member
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Member' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/reminders:
+    get:
+      tags: [reminders]
+      operationId: listReminders
+      summary: Reminders filtered by member, status and due window
+      x-phase: P3
+      x-stories: [US-023, US-033, US-035]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters:
+        - name: member_id
+          in: query
+          schema: { type: integer, minimum: 1 }
+        - name: status
+          in: query
+          style: form
+          explode: false
+          schema:
+            type: array
+            items: { $ref: '#/components/schemas/ReminderStatus' }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200':
+          description: Page of reminders ordered by next fire time
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReminderPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [reminders]
+      operationId: createReminder
+      summary: Create a reminder from the kiosk touch flow (Who/What/When/Repeat)
+      description: |
+        Kiosk callers only (no PIN; PRD A-09). Safety rules (SEC-08, ADR-023, PRD A-22 = H-SEC-3 accepted):
+        priority is at most `high`; `night_mode_enabled` is always false (cannot sound in Night/DND); `created_by` is set
+        to `kiosk` by the server; at most 20 active kiosk- or voice-created reminders (409 `reminder.kiosk_limit_reached`). Without a PIN nobody can cancel or delete an admin-created or `critical` reminder; only snooze, done or dismiss (409 `reminder.protected`). Acknowledgements are audit-logged without the title.
+        Admin creation with the full schema is `POST /api/v1/admin/reminders`.
+      x-phase: P3
+      x-stories: [US-030]
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KioskReminderCreate' }
+            example:
+              member_id: 1
+              title: Take BP tablet
+              due_at: '2026-12-10T06:30:00Z'
+              repeat_rule: daily
+              priority: high
+              template_id: take_tablet
+      responses:
+        '201':
+          description: Created
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reminder' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/reminders/templates:
+    get:
+      tags: [reminders]
+      operationId: listReminderTemplates
+      summary: Elder-friendly templates (take tablet, drink water, walk, prayer, BP check, bedtime)
+      x-phase: P3
+      x-stories: [US-030]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters:
+        - name: lang
+          in: query
+          schema: { $ref: '#/components/schemas/Language' }
+      responses:
+        '200':
+          description: Templates
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 50
+                items: { $ref: '#/components/schemas/ReminderTemplate' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/reminders/{reminder_id}:
+    get:
+      tags: [reminders]
+      operationId: getReminder
+      x-phase: P3
+      x-stories: [US-023]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      responses:
+        '200':
+          description: Reminder
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reminder' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/reminders/{reminder_id}/snooze:
+    post:
+      tags: [reminders]
+      operationId: snoozeReminder
+      summary: Snooze an active reminder
+      description: |
+        Sets `snooze_until = now + minutes` (default `night_settings.default_snooze_minutes`), increments `snooze_count`,
+        status `snoozed`. Rejected with 409 `reminder.snooze_limit_reached` once `max_snooze_count` is reached.
+        Repeats with the same `request_id` within 60 s return the first result (double-press safe).
+      x-phase: P3
+      x-stories: [US-028, US-039, US-044]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SnoozeRequest' }
+            example: { request_id: 0b3f6c1e-6a52-4d0e-8f7d-9b1b8c7f2a11, minutes: 10, source: touch }
+      responses:
+        '200':
+          description: Snoozed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reminder' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/reminders/{reminder_id}/done:
+    post:
+      tags: [reminders]
+      operationId: completeReminder
+      summary: Mark done (repeating reminders roll to the next occurrence and return to scheduled). Idempotent.
+      description: |
+        For a `critical` reminder, a touch Done needs `confirm: true` (the UI shows a confirm step; the long-press button
+        path is unchanged). Without it the server returns 409 `reminder.confirm_required` (SEC-08d, PRD A-22).
+        Every acknowledgement is logged at INFO with reminder id, action and source, never the title (SEC-08f).
+      x-phase: P3
+      x-stories: [US-028, US-044]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AckRequest' }
+      responses:
+        '200':
+          description: Updated reminder
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reminder' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/reminders/{reminder_id}/dismiss:
+    post:
+      tags: [reminders]
+      operationId: dismissReminder
+      summary: Dismiss the alert without completing (missed reminders stay visible until dismissed). Idempotent.
+      x-phase: P3
+      x-stories: [US-027, US-028, US-044]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AckRequest' }
+      responses:
+        '200':
+          description: Updated reminder
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Reminder' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/speech/stop:
+    post:
+      tags: [speech]
+      operationId: stopSpeech
+      summary: Stop the current utterance and clear queued replies/ambient speech (does not acknowledge reminders)
+      x-phase: P3
+      x-stories: [US-025, US-047]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '204': { description: Stopped }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- P4 night
+  /api/v1/night:
+    get:
+      tags: [night]
+      operationId: getNightState
+      x-phase: P4
+      x-stories: [US-034, US-035, US-036, US-038]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200':
+          description: Night state and settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NightState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/night/{action}:
+    post:
+      tags: [night]
+      operationId: nightAction
+      summary: '"Good night" (enter night now), "Wake up" (leave night / screen on), screen_on after screen-off'
+      x-phase: P4
+      x-stories: [US-037, US-046]
+      security: [ { kioskClient: [] } ]
+      parameters:
+        - name: action
+          in: path
+          required: true
+          schema: { type: string, enum: [good_night, wake_up, screen_on] }
+      responses:
+        '200':
+          description: New night state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NightState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- P5 voice
+  /api/v1/voice/ask:
+    post:
+      tags: [voice]
+      operationId: startAsk
+      summary: On-screen Ask / push-to-talk start (same as the physical Ask button)
+      x-phase: P5
+      x-stories: [US-040]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '202': { description: Capture requested; progress arrives as voice.state events }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+
+  /api/v1/voice/cancel:
+    post:
+      tags: [voice]
+      operationId: cancelAsk
+      x-phase: P5
+      x-stories: [US-040, US-047]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '204': { description: Cancelled }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/voice/mute:
+    put:
+      tags: [voice]
+      operationId: setMute
+      summary: Software mute (mirrors the mute button)
+      x-phase: P5
+      x-stories: [US-048]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [muted]
+              properties:
+                muted: { type: boolean }
+      responses:
+        '200':
+          description: Mic state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MicState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/audio/volume:
+    put:
+      tags: [voice]
+      operationId: setVolume
+      x-phase: P5
+      x-stories: [US-050]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                level: { type: integer, minimum: 0, maximum: 100 }
+                step: { type: string, enum: [up, down] }
+              oneOf:
+                - required: [level]
+                - required: [step]
+      responses:
+        '200':
+          description: New level
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [level]
+                properties:
+                  level: { type: integer, minimum: 0, maximum: 100 }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  # ---------------------------------------------------------------- P6 assistant
+  /api/v1/assistant/questions:
+    post:
+      tags: [assistant]
+      operationId: askQuestion
+      summary: Typed question (voice questions arrive via voice.service and use the same pipeline)
+      description: |
+        Runs the local intent router first; unmatched text goes to the LLM gateway (Ollama). The answer streams as
+        `assistant.answer` events with the returned `interaction_id`. Quota exhaustion or LLM unavailability yields a
+        localised local answer (never an error to the user).
+      x-phase: P6
+      x-stories: [US-052, US-053, US-054, US-055, US-056]
+      x-rate-limit: '≤ 6 questions per minute per device, one in flight (SEC-29)'
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/QuestionRequest' }
+      responses:
+        '202':
+          description: Accepted; answer streams over WebSocket
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [interaction_id]
+                properties:
+                  interaction_id: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  # ---------------------------------------------------------------- P7 quiz
+  /api/v1/quiz/sessions:
+    post:
+      tags: [quiz]
+      operationId: startQuiz
+      summary: Ask a named person a question now
+      x-phase: P7
+      x-stories: [US-061, US-062]
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [member_id]
+              properties:
+                member_id: { type: integer, minimum: 1 }
+                category: { type: string, maxLength: 64 }
+      responses:
+        '201':
+          description: Question asked
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuizPrompt' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/quiz/sessions/{session_id}/answer:
+    post:
+      tags: [quiz]
+      operationId: answerQuiz
+      x-phase: P7
+      x-stories: [US-062, US-063]
+      security: [ { kioskClient: [] } ]
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: { type: string, maxLength: 64 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                option_index: { type: integer, minimum: 0, maximum: 9 }
+                text: { type: string, maxLength: 200 }
+              oneOf:
+                - required: [option_index]
+                - required: [text]
+      responses:
+        '200':
+          description: Result (a quiz_scores row is written)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuizResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/quiz/leaderboard:
+    get:
+      tags: [quiz]
+      operationId: getLeaderboard
+      x-phase: P7
+      x-stories: [US-063]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters:
+        - name: week_start
+          in: query
+          description: Local date of the week's Monday; default current week.
+          schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Leaderboard
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 50
+                items: { $ref: '#/components/schemas/LeaderboardEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- P8/P9 media
+  /api/v1/media/items:
+    get:
+      tags: [media]
+      operationId: listMediaItems
+      summary: Approved catalogue (kiosk sees approved items only; local sources only until integrations are approved)
+      x-phase: P8
+      x-stories: [US-066, US-067, US-069]
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      parameters:
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/MediaType' }
+        - name: category
+          in: query
+          schema: { type: string, maxLength: 64 }
+        - name: language
+          in: query
+          schema: { $ref: '#/components/schemas/Language' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200':
+          description: Page of media items
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaItemPage' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/media/playback:
+    get:
+      tags: [media]
+      operationId: getPlayback
+      x-phase: P8
+      x-stories: [US-065, US-069]
+      security: [ { kioskClient: [] } ]
+      responses:
+        '200':
+          description: Now playing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaybackState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [media]
+      operationId: startPlayback
+      summary: Play an approved media item (enters video or music mode)
+      x-phase: P8
+      x-stories: [US-065, US-067, US-069]
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [media_item_id]
+              properties:
+                media_item_id: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Playing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaybackState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/media/playback/{action}:
+    post:
+      tags: [media]
+      operationId: playbackAction
+      x-phase: P8
+      x-stories: [US-050, US-065, US-069]
+      security: [ { kioskClient: [] } ]
+      parameters:
+        - name: action
+          in: path
+          required: true
+          schema: { type: string, enum: [pause, resume, next, previous, stop] }
+      responses:
+        '200':
+          description: New playback state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlaybackState' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /media/files/{media_item_id}:
+    get:
+      tags: [binary]
+      operationId: streamLocalMedia
+      summary: Stream a local video/music file (supports bounded HTTP Range). Local sources only.
+      description: |
+        Never public (SEC-41, ADR-020). Range: a single `bytes=start-[end]` range only; each 206 response carries at most
+        8 MiB; multi-range or out-of-bounds requests return 416. Content type comes from the DB, never sniffed.
+      x-phase: P8
+      x-stories: [US-067, US-069]
+      security: [ { mediaSameOrigin: [] }, { adminSession: [] } ]
+      parameters:
+        - name: media_item_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+        - { $ref: '#/components/parameters/MediaHash' }
+        - name: Range
+          in: header
+          schema: { type: string, pattern: '^bytes=\d{1,15}-\d{0,15}$' }
+      responses:
+        '200':
+          description: Full file
+          content:
+            video/mp4: { schema: { type: string, contentMediaType: video/mp4 } }
+            audio/mpeg: { schema: { type: string, contentMediaType: audio/mpeg } }
+        '206': { description: Partial content (≤ 8 MiB per response) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '416': { description: 'Range not satisfiable (multi-range, malformed or out of bounds)' }
+
+  # ---------------------------------------------------------------- Admin session (first phase with admin actions)
+  /api/v1/admin/session:
+    get:
+      tags: [admin]
+      operationId: getAdminSession
+      summary: Is there a valid admin session? Is a PIN set at all?
+      x-auth: public
+      x-phase: P3
+      x-stories: [US-094, US-079]
+      responses:
+        '200':
+          description: Session status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminSessionStatus' }
+    post:
+      tags: [admin]
+      operationId: createAdminSession
+      summary: Log in with the PIN
+      description: |
+        Escalating lockout shared by kiosk and phone (SEC-10): 5 consecutive failures → 5 min, then 15 min, then 60 min (cap),
+        plus a global limit of 30 attempts per hour. 429 with Retry-After. The session id is regenerated at login and bound
+        to the client IP. Kiosk sessions end when Admin mode exits or times out (A-21).
+        Requires `Content-Type: application/json` and an allowed `Origin` even though it is public (DF-22).
+      x-auth: public
+      x-phase: P3
+      x-stories: [US-094, US-079]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PinRequest' }
+      responses:
+        '204':
+          description: Logged in
+          headers:
+            Set-Cookie:
+              description: fc_admin session cookie (HttpOnly; SameSite=Strict; Path=/; + Secure if LAN HTTPS, H-SEC-1)
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+    delete:
+      tags: [admin]
+      operationId: deleteAdminSession
+      x-phase: P3
+      x-stories: [US-094, US-079]
+      security: [ { adminSession: [] } ]
+      responses:
+        '204': { description: Logged out }
+
+  /api/v1/admin/pin/initial:
+    post:
+      tags: [admin]
+      operationId: setInitialAdminPin
+      summary: First-run PIN setup. Kiosk only, and only while no PIN exists (SEC-09).
+      description: |
+        Returns 409 `auth.pin_already_set` once a PIN exists. Trivial PINs (repeated digits, sequences, member birthdays as
+        DDMMYY) are rejected with 422. Forgotten PIN: local CLI only (`python -m backend.cli reset-pin`, run on the device).
+      x-phase: P3
+      x-stories: [US-094, US-079]
+      security: [ { kioskClient: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [new_pin]
+              properties:
+                new_pin: { $ref: '#/components/schemas/Pin' }
+      responses:
+        '204': { description: PIN set; an admin session is NOT created }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/pin:
+    put:
+      tags: [admin]
+      operationId: changeAdminPin
+      summary: Change the PIN (admin session + current PIN + step-up)
+      description: |
+        A wrong `current_pin` counts toward the shared lockout (429). A successful change invalidates all admin sessions,
+        including the caller's. A correct `current_pin` in the request satisfies the step-up requirement (so this works
+        in P3, before `POST /admin/session/step-up` exists). There is no kiosk-only path here: a kiosk without an admin
+        session gets 401. First-run setup is `POST /admin/pin/initial` (ADR-021).
+      x-phase: P3
+      x-stories: [US-094, US-079]
+      x-step-up: true
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [current_pin, new_pin]
+              properties:
+                current_pin: { $ref: '#/components/schemas/Pin' }
+                new_pin: { $ref: '#/components/schemas/Pin' }
+      responses:
+        '204': { description: PIN changed; all sessions invalidated }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /api/v1/admin/session/step-up:
+    post:
+      tags: [admin]
+      operationId: stepUpAdminSession
+      summary: Re-enter the PIN to unlock sensitive operations for 5 minutes (SEC-11)
+      description: |
+        Failures count toward the shared lockout. Operations marked `x-step-up` return 403 `auth.step_up_required` without it.
+        Phase P6 because `adminPutLlmQuota` (P6) is the first step-up operation that does not carry its own PIN
+        (`PUT /admin/pin` uses `current_pin` instead). The threat model deadline for step-up is Gate-P11 (SEC-11); delivering
+        it earlier is allowed. Step-up state is cleared by logout, PIN change and session expiry (ADR-021).
+      x-phase: P6
+      x-stories: [US-094, US-079, US-056, US-088]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/PinRequest' } } }
+      responses:
+        '204': { description: Step-up valid for 5 minutes }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  # ---------------------------------------------------------------- P11 admin management
+  /api/v1/admin/members:
+    get:
+      tags: [admin, members]
+      operationId: adminListMembers
+      x-phase: P3
+      x-stories: [US-080]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Offset' } ]
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/MemberPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [admin, members]
+      operationId: adminCreateMember
+      x-phase: P3
+      x-stories: [US-080]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MemberWrite' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Member' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/members/{member_id}:
+    patch:
+      tags: [admin, members]
+      operationId: adminUpdateMember
+      x-phase: P3
+      x-stories: [US-080]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/MemberId' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MemberPatch' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Member' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [admin, members]
+      operationId: adminDeleteMember
+      description: Cascades to the member's reminders, quiz schedules and scores.
+      x-phase: P3
+      x-stories: [US-080]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/MemberId' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/admin/members/{member_id}/photo:
+    put:
+      tags: [admin, members]
+      operationId: adminSetMemberPhoto
+      x-phase: P3
+      x-stories: [US-080]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/MemberId' } ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, contentMediaType: image/jpeg, description: 'JPEG/PNG/WebP, max 15 MB; HEIC rejected (PRD A-25); decoded in the isolated worker and re-encoded (ADR-022)' }
+      responses:
+        '204': { description: Photo stored }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/admin/reminders:
+    post:
+      tags: [admin, reminders]
+      operationId: adminCreateReminder
+      summary: Create a reminder with the full schema (critical priority, night sounding)
+      x-phase: P3
+      x-stories: [US-030, US-081, US-094]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/AdminReminderCreate' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/Reminder' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/reminders/{reminder_id}:
+    patch:
+      tags: [admin, reminders]
+      operationId: adminUpdateReminder
+      x-phase: P3
+      x-stories: [US-081]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/ReminderPatch' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Reminder' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [admin, reminders]
+      operationId: adminDeleteReminder
+      description: Also deletes its recorded voice message and purges its TTS cache entries.
+      x-phase: P3
+      x-stories: [US-081]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/admin/reminders/{reminder_id}/voice-message:
+    put:
+      tags: [admin, reminders]
+      operationId: adminUploadVoiceMessage
+      summary: Deliberately saved recorded voice message (the only stored audio; capture method pending PRD Q10)
+      x-phase: P3
+      x-stories: [US-032]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, contentMediaType: audio/wav, description: 'WAV/OGG/MP3, max 60 s / 2 MB (SEC-36); stored 0600, deleted with the reminder' }
+      responses:
+        '204': { description: Stored }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+    delete:
+      tags: [admin, reminders]
+      operationId: adminDeleteVoiceMessage
+      x-phase: P3
+      x-stories: [US-032]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ReminderId' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/admin/quiz/questions:
+    get:
+      tags: [admin, quiz]
+      operationId: adminListQuestions
+      x-phase: P7
+      x-stories: [US-058, US-059, US-082]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: review
+          in: query
+          description: pending = LLM-generated questions awaiting review (US-059)
+          schema: { type: string, enum: [approved, pending] }
+        - name: category
+          in: query
+          schema: { type: string, maxLength: 64 }
+        - name: language
+          in: query
+          schema: { $ref: '#/components/schemas/Language' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/QuizQuestionPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [admin, quiz]
+      operationId: adminCreateQuestion
+      x-phase: P11
+      x-stories: [US-082]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/QuizQuestionWrite' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/QuizQuestion' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/quiz/questions/{question_id}:
+    put:
+      tags: [admin, quiz]
+      operationId: adminReplaceQuestion
+      x-phase: P11
+      x-stories: [US-082]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/QuestionId' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/QuizQuestionWrite' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/QuizQuestion' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [admin, quiz]
+      operationId: adminRetireQuestion
+      description: Deletes if never answered; otherwise retires it (scores are kept; ARCHITECTURE §4.3).
+      x-phase: P11
+      x-stories: [US-082]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/QuestionId' } ]
+      responses:
+        '204': { description: Deleted or retired }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/admin/quiz/questions/{question_id}/review:
+    post:
+      tags: [admin, quiz]
+      operationId: adminReviewQuestion
+      summary: Approve or reject an LLM-generated question
+      x-phase: P7
+      x-stories: [US-059]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/QuestionId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [approve, reject] }
+      responses:
+        '204': { description: Reviewed }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/admin/quiz/schedules:
+    get:
+      tags: [admin, quiz]
+      operationId: adminListSchedules
+      x-phase: P7
+      x-stories: [US-060, US-082]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/Limit' }, { $ref: '#/components/parameters/Offset' } ]
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/QuizSchedulePage' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [admin, quiz]
+      operationId: adminCreateSchedule
+      x-phase: P7
+      x-stories: [US-060, US-082]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/QuizScheduleWrite' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/QuizSchedule' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/quiz/schedules/{schedule_id}:
+    put:
+      tags: [admin, quiz]
+      operationId: adminReplaceSchedule
+      x-phase: P7
+      x-stories: [US-060, US-082]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ScheduleId' } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/QuizScheduleWrite' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/QuizSchedule' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [admin, quiz]
+      operationId: adminDeleteSchedule
+      x-phase: P7
+      x-stories: [US-060, US-082]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/ScheduleId' } ]
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/admin/photos:
+    get:
+      tags: [admin, photos]
+      operationId: adminListPhotos
+      x-phase: P11
+      x-stories: [US-083]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: status
+          in: query
+          schema: { $ref: '#/components/schemas/PhotoStatus' }
+        - name: hidden
+          in: query
+          schema: { type: boolean }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/PhotoPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/admin/photos/{photo_id}/{action}:
+    post:
+      tags: [admin, photos]
+      operationId: adminPhotoAction
+      summary: approve / reject a pending photo, or unhide a hidden one
+      x-phase: P11
+      x-stories: [US-083]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - { $ref: '#/components/parameters/PhotoId' }
+        - name: action
+          in: path
+          required: true
+          schema: { type: string, enum: [approve, reject, unhide] }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Photo' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/admin/photos/bulk:
+    post:
+      tags: [admin, photos]
+      operationId: adminBulkPhotoAction
+      summary: Approve or reject several pending photos in one action (step-up required, SEC-11)
+      description: |
+        Approving or rejecting more than one photo at once needs a recent step-up (US-083). Each photo is processed
+        independently; per-photo results are returned. Every approval and rejection is an INFO audit event with the photo id
+        only (SEC-22). Single-photo actions use `adminPhotoAction` and need no step-up.
+      x-phase: P11
+      x-stories: [US-083]
+      x-step-up: true
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, photo_ids]
+              properties:
+                action: { type: string, enum: [approve, reject] }
+                photo_ids:
+                  type: array
+                  minItems: 2
+                  maxItems: 200
+                  uniqueItems: true
+                  items: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Per-photo results
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [results]
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      required: [photo_id, outcome]
+                      properties:
+                        photo_id: { type: integer, minimum: 1 }
+                        outcome: { type: string, enum: [approved, rejected, not_found, not_pending] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/photos/{photo_id}/focus:
+    put:
+      tags: [admin, photos]
+      operationId: adminSetFocusPoint
+      summary: Manual focus-point override (stored inside face_focus_json)
+      description: Runs in the kiosk Admin mode in P10 (A-26); phone access P11.
+      x-phase: P10
+      x-stories: [US-074]
+      security: [ { adminSession: [] } ]
+      parameters: [ { $ref: '#/components/parameters/PhotoId' } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/FocusPoint'
+                - type: 'null'
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Photo' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/admin/photos/rescan:
+    post:
+      tags: [admin, photos]
+      operationId: adminRescanPhotos
+      summary: Rescan local folders (also runs on a schedule)
+      description: Manual rescan from the kiosk Admin mode. Automatic folder rescans run from P2 (US-012) and need no endpoint.
+      x-phase: P3
+      x-stories: [US-012]
+      security: [ { adminSession: [] } ]
+      responses:
+        '202': { description: Rescan started }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/admin/photos/import/usb:
+    post:
+      tags: [admin, photos]
+      operationId: adminImportUsb
+      summary: Import photos from a detected USB drive into Pending
+      x-phase: P11
+      x-stories: [US-084]
+      security: [ { adminSession: [] } ]
+      responses:
+        '202': { description: Import started }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/upload-codes:
+    post:
+      tags: [uploads]
+      operationId: createUploadCode
+      summary: Show a one-time 6-digit upload code / QR on the kiosk (valid 15 min)
+      description: Pending human decision H-SEC-2 (recommended option A). Dropped if option B is chosen.
+      x-phase: P11
+      x-stories: [US-085]
+      x-pending-decision: H-SEC-2
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '201':
+          description: Code created (displayed on the kiosk; never sent to LAN clients)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, expires_at]
+                properties:
+                  code: { type: string, pattern: '^\d{6}$' }
+                  expires_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/uploads/session:
+    post:
+      tags: [uploads]
+      operationId: createUploadSession
+      summary: Exchange the one-time code for an upload-only session cookie (fc_upload)
+      description: Codes are single-use. 5 wrong codes from one client address → that address is blocked for 5 min (429), separate from the admin PIN lockout (PRD US-085). Pending H-SEC-2 (PRD Q19).
+      x-auth: public
+      x-phase: P11
+      x-stories: [US-085]
+      x-pending-decision: H-SEC-2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, pattern: '^\d{6}$', writeOnly: true }
+      responses:
+        '204':
+          description: Upload session created (15 min, upload-only)
+          headers:
+            Set-Cookie: { description: 'fc_upload (HttpOnly; SameSite=Strict; Path=/api/v1/uploads)', schema: { type: string } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+  /api/v1/uploads/photos:
+    post:
+      tags: [uploads]
+      operationId: uploadPhotos
+      summary: Phone upload page; files land in Pending (never shown on the kiosk until approved)
+      description: |
+        SEC-14/SEC-15: ≤ 30 MB per file, ≤ 20 files per request, ≤ 60 files per hour per IP, Pending quota (500 files / 2 GB),
+        free-space floor (reject below 1 GB or 10 % free; 507). Magic-byte allow-list JPEG, PNG, WebP (PRD A-25); HEIC is rejected with `upload.heic_not_supported` and a guidance message ("set the phone camera to Most Compatible / share as JPEG"); SVG/GIF/TIFF and anything else are rejected.
+        Files are stored under server-generated names outside any served directory and decoded only in the isolated
+        decode worker. **Per-file vs request limits:** each file is judged on its own. A file over 30 MB, of a disallowed
+        type, undecodable, or over the Pending quota is skipped and reported in `rejections[]` (`upload.too_large`,
+        `upload.type_not_allowed`, `upload.heic_not_supported`, `upload.decode_failed`, `upload.quota_reached`) while the
+        other files are accepted (202). 413 is returned only when the **whole request** exceeds its limits (more than
+        20 files, or a total body over 20 × 30 MB plus multipart overhead); 429 when the hourly per-address limit is
+        reached; 507 below the free-space floor. Streaming stops reading a file part as soon as it passes 30 MB.
+        **Auth pending H-SEC-2**: option A (recommended) = `uploadToken`; option B = `x-auth: public` (PRD A-18).
+      x-phase: P11
+      x-stories: [US-085]
+      x-pending-decision: H-SEC-2
+      security: [ { uploadToken: [] } ]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [files]
+              properties:
+                files:
+                  type: array
+                  maxItems: 20
+                  items: { type: string, contentMediaType: application/octet-stream, description: 'JPEG, PNG or WebP (PRD A-25); ≤ 30 MB' }
+      responses:
+        '202':
+          description: Accepted into Pending (per-file results; rejected files carry a stable code for the guidance message)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [accepted, rejected]
+                properties:
+                  accepted: { type: integer, minimum: 0 }
+                  rejected: { type: integer, minimum: 0 }
+                  rejections:
+                    type: array
+                    maxItems: 20
+                    items:
+                      type: object
+                      required: [index, code]
+                      properties:
+                        index: { type: integer, minimum: 0, description: Position of the file in the request }
+                        code: { type: string, enum: [upload.heic_not_supported, upload.type_not_allowed, upload.too_large, upload.decode_failed, upload.quota_reached] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
+
+  /api/v1/admin/media-items:
+    get:
+      tags: [admin, media]
+      operationId: adminListMediaItems
+      x-phase: P11
+      x-stories: [US-086]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/MediaType' }
+        - { $ref: '#/components/parameters/Limit' }
+        - { $ref: '#/components/parameters/Offset' }
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { $ref: '#/components/schemas/MediaItemPage' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [admin, media]
+      operationId: adminCreateMediaItem
+      description: Only `source=local` is accepted until the matching integration (C3/C4/C5) is approved and enabled.
+      x-phase: P8
+      x-stories: [US-066, US-086]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MediaItemWrite' } } }
+      responses:
+        '201': { description: Created, content: { application/json: { schema: { $ref: '#/components/schemas/MediaItem' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/media-items/{media_item_id}:
+    put:
+      tags: [admin, media]
+      operationId: adminReplaceMediaItem
+      x-phase: P11
+      x-stories: [US-086]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: media_item_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/MediaItemWrite' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/MediaItem' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [admin, media]
+      operationId: adminDeleteMediaItem
+      x-phase: P11
+      x-stories: [US-086]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: media_item_id
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1 }
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/v1/admin/settings:
+    get:
+      tags: [admin, settings]
+      operationId: adminGetSettings
+      summary: Admin-editable settings with their source layer (default/file/db/env) and env-pinned flags
+      description: Never returns `admin.pin_*`, secrets or deployment keys (SEC-09, SEC-37).
+      x-phase: P11
+      x-stories: [US-087]
+      security: [ { adminSession: [] } ]
+      responses:
+        '200': { description: Settings, content: { application/json: { schema: { $ref: '#/components/schemas/AdminSettings' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [admin, settings]
+      operationId: adminPatchSettings
+      description: |
+        JSON merge patch over admin_editable keys only. Env-pinned, secret or deployment keys return 409 `settings.not_editable`.
+        **Step-up (SEC-11):** a patch that touches any key listed in `x-step-up-keys` needs a recent step-up, else 403
+        `auth.step_up_required`; other keys do not.
+        **Unrestricted video search** (`media.video_search_unrestricted`, FR-122, PRD Q16): accepted only when C3 (YouTube) is
+        approved in this build and enabled; otherwise 409 `integration.not_enabled`. Enabling it also needs step-up.
+        Integration enable flags (`integrations.<name>.enabled`) follow the same rules (approved adapter + step-up).
+      x-step-up-keys: [media.video_search_unrestricted, 'integrations.*.enabled']
+      x-phase: P11
+      x-stories: [US-087]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/merge-patch+json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/AdminSettings' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/night-settings:
+    get:
+      tags: [admin, night]
+      operationId: adminGetNightSettings
+      x-phase: P4
+      x-stories: [US-034, US-087]
+      security: [ { adminSession: [] } ]
+      responses:
+        '200': { description: Night settings, content: { application/json: { schema: { $ref: '#/components/schemas/NightSettings' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [admin, night]
+      operationId: adminPutNightSettings
+      x-phase: P4
+      x-stories: [US-034, US-087]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/NightSettings' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/NightSettings' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/llm/usage:
+    get:
+      tags: [admin, assistant]
+      operationId: adminGetLlmUsage
+      x-phase: P6
+      x-stories: [US-056, US-088]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: month
+          in: query
+          schema: { type: string, pattern: '^\d{4}-\d{2}$' }
+      responses:
+        '200':
+          description: Daily rows for the month plus totals
+          content: { application/json: { schema: { $ref: '#/components/schemas/LlmUsageReport' } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /api/v1/admin/llm/quotas:
+    get:
+      tags: [admin, assistant]
+      operationId: adminGetLlmQuotas
+      x-phase: P6
+      x-stories: [US-056, US-088]
+      security: [ { adminSession: [] } ]
+      responses:
+        '200':
+          description: Per-provider quotas
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/LlmQuota' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    put:
+      tags: [admin, assistant]
+      operationId: adminPutLlmQuota
+      description: Only providers present in the build are accepted (ollama until C8 is approved). Raising a quota needs step-up.
+      x-step-up: true
+      x-phase: P6
+      x-stories: [US-056, US-088]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/LlmQuota' } } }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/LlmQuota' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /api/v1/admin/backups:
+    get:
+      tags: [admin]
+      operationId: adminListBackups
+      x-phase: P11
+      x-stories: [US-089]
+      security: [ { adminSession: [] } ]
+      responses:
+        '200':
+          description: Backups (newest first)
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 100
+                items: { $ref: '#/components/schemas/Backup' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [admin]
+      operationId: adminCreateBackup
+      description: USB backups are encrypted by default (pending H-SEC-6). `.env` is never included.
+      x-step-up: true
+      x-phase: P11
+      x-stories: [US-089]
+      security: [ { adminSession: [] } ]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                target: { type: string, enum: [local, usb] }
+      responses:
+        '202': { description: Backup started }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+
+  /api/v1/admin/backups/{backup_id}/restore:
+    post:
+      tags: [admin]
+      operationId: adminRestoreBackup
+      description: |
+        Takes a safety backup first, validates (integrity_check, Alembic revision, settings schema, paths re-resolved under the
+        data root), restores, then restarts the backend. Cannot change the PIN unless `restore_pin` is set, and cannot enable an
+        unapproved integration (SEC-34).
+      x-step-up: true
+      x-phase: P11
+      x-stories: [US-089]
+      security: [ { adminSession: [] } ]
+      parameters:
+        - name: backup_id
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[A-Za-z0-9._-]{1,100}$' }
+      responses:
+        '202': { description: Restore started }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /api/v1/admin/diagnostics:
+    get:
+      tags: [admin, system]
+      operationId: adminDiagnostics
+      summary: Latency summaries and counters (reminder dispatch, voice command, LLM), memory, uptime
+      x-phase: P1
+      x-stories: [US-007, US-092]
+      description: |
+        Metrics only (latency summaries, quota usage, uptime, memory); no content, names or secrets. In P1 it is read by the
+        on-device perf scripts as `kioskClient` (loopback only, so never reachable from the LAN); admin sessions (P3+) may
+        also read it, including from the phone in P11.
+      security: [ { kioskClient: [] }, { adminSession: [] } ]
+      responses:
+        '200': { description: Diagnostics, content: { application/json: { schema: { $ref: '#/components/schemas/Diagnostics' } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+components:
+  securitySchemes:
+    kioskClient:
+      type: apiKey
+      in: header
+      name: X-FC-Client
+      description: 'Value must be "kiosk" AND the TCP peer must be loopback. Not a secret; prevents cross-origin requests via forced preflight.'
+    adminSession:
+      type: apiKey
+      in: cookie
+      name: fc_admin
+      description: 'Server-side session id from POST /api/v1/admin/session (HttpOnly, SameSite=Strict, 30 min idle, 12 h absolute, IP-bound). State-changing requests also send X-FC-Client: admin and an allowed Origin.'
+    mediaSameOrigin:
+      type: apiKey
+      in: header
+      name: Sec-Fetch-Site
+      description: '/media only (ADR-020, SEC-41). Value same-origin (or none for direct kiosk navigation) AND loopback peer AND Host allow-list. Sent automatically by Chromium on <img>/<video> loads. Not a secret; combined with the unguessable ?h= hash.'
+    uploadToken:
+      type: apiKey
+      in: cookie
+      name: fc_upload
+      description: 'Upload-only session (15 min) from POST /api/v1/uploads/session with a one-time kiosk code. Pending human decision H-SEC-2.'
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    Offset:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    MemberId:
+      name: member_id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    ReminderId:
+      name: reminder_id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    PhotoId:
+      name: photo_id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    QuestionId:
+      name: question_id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    ScheduleId:
+      name: schedule_id
+      in: path
+      required: true
+      schema: { type: integer, minimum: 1 }
+    MediaHash:
+      name: h
+      in: query
+      required: true
+      description: Content hash of the stored file (server-provided in URLs). Mismatch or missing → 404.
+      schema: { type: string, pattern: '^[a-f0-9]{16,64}$' }
+
+  responses:
+    ValidationError:
+      description: Request failed validation
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example:
+            type: https://family-companion.local/problems/validation
+            title: Validation failed
+            status: 422
+            code: validation.failed
+            errors:
+              - { field: mode, message: 'must be one of photo_frame, night, video, music, ask, reminder_alert, quiz, admin' }
+    Unauthorized:
+      description: Missing/invalid kiosk client or admin session, or wrong PIN
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example: { type: https://family-companion.local/problems/unauthorized, title: Unauthorized, status: 401, code: auth.required }
+    NotFound:
+      description: Resource not found (also returned for dev endpoints outside dev mode)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Conflict:
+      description: State does not allow this action
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            snooze_limit:
+              value: { type: https://family-companion.local/problems/conflict, title: Snooze limit reached, status: 409, code: reminder.snooze_limit_reached, params: { max_snooze_count: 3 } }
+            transition:
+              value: { type: https://family-companion.local/problems/conflict, title: Mode transition not allowed, status: 409, code: mode.transition_not_allowed, params: { from: reminder_alert, to: music } }
+            integration:
+              value: { type: https://family-companion.local/problems/conflict, title: Integration not enabled, status: 409, code: integration.not_enabled, params: { name: youtube } }
+    TooManyRequests:
+      description: Rate limited or PIN lockout
+      headers:
+        Retry-After: { schema: { type: integer } }
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example: { type: https://family-companion.local/problems/rate-limited, title: Too many attempts, status: 429, code: auth.pin_locked }
+    PayloadTooLarge:
+      description: Upload too large
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    UnsupportedMediaType:
+      description: >-
+        `Content-Type` is not the declared type (`request.unsupported_media_type`; JSON operations accept only
+        `application/json`, or `application/merge-patch+json` where declared; DF-22, SEC-12), or an uploaded file type is not
+        allowed (`upload.type_not_allowed`).
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    BadRequest:
+      description: Host not in the allow-list (`request.bad_host`) or malformed request
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    Forbidden:
+      description: Origin not allowed (`request.bad_origin`), step-up required (`auth.step_up_required`), or caller type not allowed
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    InsufficientStorage:
+      description: Free-space floor reached (`storage.low`); protects reminder writes
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+    ServiceUnavailable:
+      description: A required local subsystem is unavailable (e.g. voice.service down)
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          example: { type: https://family-companion.local/problems/unavailable, title: Voice unavailable, status: 503, code: voice.unavailable }
+
+  schemas:
+    # ------------------------------------------------ common
+    Problem:
+      type: object
+      description: RFC 9457 problem details plus a stable machine code. The UI localises by `code`.
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, format: uri }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        code: { type: string, pattern: '^[a-z_]+(\.[a-z_]+)+$', examples: [reminder.snooze_limit_reached, llm.quota_exhausted, integration.not_enabled] }
+        params: { type: object, additionalProperties: true }
+        request_id: { type: string }
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: { type: string }
+              message: { type: string }
+    PageMeta:
+      type: object
+      required: [total, limit, offset]
+      properties:
+        total: { type: integer, minimum: 0 }
+        limit: { type: integer, minimum: 1, maximum: 200 }
+        offset: { type: integer, minimum: 0 }
+    Language:
+      type: string
+      enum: [en, ta, te]
+    Mode:
+      type: string
+      enum: [photo_frame, night, video, music, ask, reminder_alert, quiz, admin]
+    SubsystemStatus:
+      type: string
+      enum: [ok, degraded, absent]
+    IntegrationName:
+      type: string
+      enum: [google_photos, google_drive, youtube, spotify, youtube_music, weather, cloud_tts, claude]
+    ButtonId:
+      type: string
+      enum: [snooze_done, mode, mute, ask]
+    PressType:
+      type: string
+      enum: [short, long]
+      default: short
+      description: long = held ≥ 2 s (configurable). On snooze_done, short = snooze, long = done (PRD A-15).
+    Orientation:
+      type: string
+      enum: [portrait, landscape, square]
+
+    # ------------------------------------------------ system
+    HealthPublic:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+    Health:
+      type: object
+      required: [status, version, boot_id, started_at, db, hardware_profile, subsystems, integrations]
+      properties:
+        status: { type: string, enum: [ok, degraded] }
+        version: { type: string }
+        boot_id: { type: string }
+        started_at: { type: string, format: date-time }
+        db: { type: string, enum: [ok, error] }
+        hardware_profile: { type: string, enum: [mock, pi] }
+        subsystems:
+          type: object
+          required: [buttons, audio_out, mic, pir, light, display, voice, ollama, scheduler]
+          properties:
+            buttons: { $ref: '#/components/schemas/SubsystemStatus' }
+            audio_out: { $ref: '#/components/schemas/SubsystemStatus' }
+            mic: { $ref: '#/components/schemas/SubsystemStatus' }
+            pir: { $ref: '#/components/schemas/SubsystemStatus' }
+            light: { $ref: '#/components/schemas/SubsystemStatus' }
+            display: { $ref: '#/components/schemas/SubsystemStatus' }
+            voice: { $ref: '#/components/schemas/SubsystemStatus' }
+            ollama: { $ref: '#/components/schemas/SubsystemStatus' }
+            scheduler: { $ref: '#/components/schemas/SubsystemStatus' }
+        integrations:
+          type: object
+          description: One key per IntegrationName; value disabled|enabled.
+          propertyNames: { $ref: '#/components/schemas/IntegrationName' }
+          additionalProperties: { type: string, enum: [disabled, enabled] }
+    IntegrationStatus:
+      type: object
+      required: [name, approval_id, status, available]
+      properties:
+        name: { $ref: '#/components/schemas/IntegrationName' }
+        approval_id: { type: string, enum: [C1, C2, C3, C4, C5, C6, C7, C8] }
+        status: { type: string, enum: [disabled, enabled] }
+        available: { type: boolean, description: 'true only if an approved adapter is installed' }
+        reason: { type: string, enum: [not_approved, not_installed, not_enabled, misconfigured] }
+    Capabilities:
+      type: object
+      required: [modes, mode_cycle, features, hardware, integrations]
+      properties:
+        modes:
+          type: object
+          description: Per mode, whether its content is delivered (false = placeholder screen).
+          propertyNames: { $ref: '#/components/schemas/Mode' }
+          additionalProperties: { type: boolean }
+        mode_cycle:
+          type: array
+          description: Effective MODE button order after skipping unavailable modes.
+          items: { $ref: '#/components/schemas/Mode' }
+        features:
+          type: object
+          additionalProperties: { type: boolean }
+          examples: [ { slideshow: false, reminders: false, night: false, voice: false, assistant: false, quiz: false, local_video: false, local_music: false, weather: false } ]
+        hardware:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/SubsystemStatus' }
+        integrations:
+          type: object
+          propertyNames: { $ref: '#/components/schemas/IntegrationName' }
+          additionalProperties: { type: boolean }
+    ModeState:
+      type: object
+      required: [mode, base, stack, inactivity_deadline]
+      properties:
+        mode: { $ref: '#/components/schemas/Mode' }
+        base: { type: string, enum: [photo_frame, night] }
+        stack:
+          type: array
+          maxItems: 3
+          description: Modes to return to, most recent last.
+          items: { $ref: '#/components/schemas/Mode' }
+        inactivity_deadline:
+          type: [string, 'null']
+          format: date-time
+          description: When auto-return will happen; null in base modes, in reminder_alert and while media is actively playing.
+        media_playing:
+          type: boolean
+          description: Video/music actively playing (not paused/ended). Suspends the inactivity timer (PRD A-19).
+    ModeChangeRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode: { $ref: '#/components/schemas/Mode' }
+        reason: { type: string, enum: [touch, voice, button, api, admin], default: api }
+    MicState:
+      type: object
+      required: [available, capturing, muted]
+      properties:
+        available: { type: boolean }
+        capturing: { type: boolean }
+        muted: { type: boolean }
+    VoiceState:
+      type: string
+      enum: [idle, listening, heard, thinking, speaking]
+    StateSnapshot:
+      type: object
+      required: [mode, night, dnd, mic, active_alerts, voice_state, capabilities, server_time, timezone, settings_version, boot_id, seq]
+      properties:
+        mode: { $ref: '#/components/schemas/ModeState' }
+        night:
+          type: object
+          required: [active, brightness]
+          properties:
+            active: { type: boolean }
+            brightness: { type: number, minimum: 0, maximum: 1 }
+        display_on: { type: boolean }
+        dnd: { type: boolean }
+        mic: { $ref: '#/components/schemas/MicState' }
+        active_alerts:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/ReminderAlert' }
+        voice_state: { $ref: '#/components/schemas/VoiceState' }
+        capabilities: { $ref: '#/components/schemas/Capabilities' }
+        server_time: { type: string, format: date-time }
+        timezone: { type: string, examples: [Asia/Kolkata] }
+        ui_language: { $ref: '#/components/schemas/Language' }
+        elder_mode: { type: boolean }
+        settings_version: { type: integer, minimum: 0 }
+        boot_id: { type: string }
+        seq: { type: integer, minimum: 0 }
+    EffectiveSettings:
+      type: object
+      description: Non-secret settings the UI needs. Additional keys may be added (non-breaking).
+      required: [timezone, ui_language, modes, slideshow]
+      properties:
+        timezone: { type: string }
+        ui_language: { $ref: '#/components/schemas/Language' }
+        elder_mode: { type: boolean }
+        modes:
+          type: object
+          required: [inactivity_timeout_minutes]
+          properties:
+            inactivity_timeout_minutes: { type: integer, minimum: 1, maximum: 1440, default: 30 }
+        slideshow:
+          type: object
+          properties:
+            interval_seconds: { type: integer, minimum: 3, maximum: 3600, default: 10 }
+            shuffle: { type: boolean, default: true }
+            show_quote: { type: boolean, default: false }
+      additionalProperties: true
+    AdminSettings:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [key, value, source, editable]
+            properties:
+              key: { type: string }
+              value: {}
+              source: { type: string, enum: [default, file, db, env] }
+              editable: { type: boolean }
+    Diagnostics:
+      type: object
+      required: [uptime_seconds, latency_ms]
+      properties:
+        uptime_seconds: { type: integer }
+        memory_rss_mb: { type: number }
+        latency_ms:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              p50: { type: number }
+              p95: { type: number }
+              max: { type: number }
+              count: { type: integer }
+        counters: { type: object, additionalProperties: { type: integer } }
+
+    # ------------------------------------------------ members
+    Member:
+      type: object
+      description: REQ §6 family_members.
+      required: [id, name, preferred_language, voice_speed, tone]
+      properties:
+        id: { type: integer }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        photo_url: { type: [string, 'null'], description: '/media/members/{id}/photo?h=<hash> when a photo exists (photo_path is never exposed)' }
+        preferred_language: { $ref: '#/components/schemas/Language' }
+        voice_speed: { type: number, minimum: 0.5, maximum: 2.0, description: '1.0 normal; >1 slower (Piper length_scale)' }
+        birthday: { type: [string, 'null'], format: date }
+        tone: { type: string, maxLength: 40, examples: [kid_friendly, elder_respectful, neutral] }
+    MemberWrite:
+      type: object
+      additionalProperties: false
+      required: [name, preferred_language]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        preferred_language: { $ref: '#/components/schemas/Language' }
+        voice_speed: { type: number, minimum: 0.5, maximum: 2.0, default: 1.0 }
+        birthday: { type: [string, 'null'], format: date }
+        tone: { type: string, maxLength: 40, default: neutral }
+    MemberPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        preferred_language: { $ref: '#/components/schemas/Language' }
+        voice_speed: { type: number, minimum: 0.5, maximum: 2.0 }
+        birthday: { type: [string, 'null'], format: date }
+        tone: { type: string, maxLength: 40 }
+    MemberPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Member' } }
+
+    # ------------------------------------------------ reminders
+    ReminderStatus:
+      type: string
+      enum: [scheduled, active, snoozed, done, missed]
+    Priority:
+      type: string
+      enum: [normal, high, critical]
+    RepeatRule:
+      type: string
+      description: once | daily | weekdays | weekly | custom:<RFC 5545 RRULE body subset>
+      pattern: '^(once|daily|weekdays|weekly|custom:FREQ=(DAILY|WEEKLY|MONTHLY)(;[A-Z]+=[A-Z0-9,+-]+)*)$'
+      examples: [daily, 'custom:FREQ=WEEKLY;BYDAY=MO,TH']
+    Reminder:
+      type: object
+      description: REQ §6 reminders (voice_message_path exposed only as a boolean).
+      required: [id, member_id, title, due_at, repeat_rule, priority, status, snooze_count, created_by, night_mode_enabled, has_voice_message]
+      properties:
+        id: { type: integer }
+        member_id: { type: integer }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        due_at: { type: string, format: date-time, description: Next occurrence (UTC) }
+        repeat_rule: { $ref: '#/components/schemas/RepeatRule' }
+        priority: { $ref: '#/components/schemas/Priority' }
+        spoken_template: { type: [string, 'null'], maxLength: 300 }
+        has_voice_message: { type: boolean }
+        snooze_count: { type: integer, minimum: 0 }
+        snooze_until: { type: [string, 'null'], format: date-time }
+        status: { $ref: '#/components/schemas/ReminderStatus' }
+        created_by: { type: string, enum: [kiosk, voice, admin] }
+        night_mode_enabled: { type: boolean }
+    KioskReminderCreate:
+      type: object
+      description: No-PIN kiosk DTO (SEC-08, SEC-19). Cannot set critical priority, night sounding, status, created_by, snooze or paths.
+      additionalProperties: false
+      required: [member_id, title, due_at]
+      properties:
+        member_id: { type: integer, minimum: 1 }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        due_at: { type: string, format: date-time }
+        repeat_rule: { allOf: [ { $ref: '#/components/schemas/RepeatRule' } ], default: once }
+        priority: { type: string, enum: [normal, high], default: normal }
+        template_id: { type: string, maxLength: 40 }
+        spoken_template:
+          type: [string, 'null']
+          maxLength: 300
+          description: 'Placeholders {name}, {time}, {title}. Default comes from the template/personality.'
+    AdminReminderCreate:
+      type: object
+      description: Admin DTO (adminSession). Full REQ §6 settable fields.
+      additionalProperties: false
+      required: [member_id, title, due_at]
+      properties:
+        member_id: { type: integer, minimum: 1 }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        due_at: { type: string, format: date-time }
+        repeat_rule: { allOf: [ { $ref: '#/components/schemas/RepeatRule' } ], default: once }
+        priority: { allOf: [ { $ref: '#/components/schemas/Priority' } ], default: normal }
+        spoken_template:
+          type: [string, 'null']
+          maxLength: 300
+          description: 'Placeholders {name}, {time}, {title}. Default comes from the template/personality.'
+        template_id: { type: string, maxLength: 40 }
+        night_mode_enabled: { type: boolean, default: false }
+    ReminderPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        member_id: { type: integer, minimum: 1 }
+        title: { type: string, minLength: 1, maxLength: 120 }
+        due_at: { type: string, format: date-time }
+        repeat_rule: { $ref: '#/components/schemas/RepeatRule' }
+        priority: { $ref: '#/components/schemas/Priority' }
+        spoken_template: { type: [string, 'null'], maxLength: 300 }
+        night_mode_enabled: { type: boolean }
+        status: { type: string, enum: [scheduled], description: 'Only re-arming a done/missed reminder is allowed.' }
+    ReminderPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Reminder' } }
+    ReminderTemplate:
+      type: object
+      required: [id, title, spoken_template, icon]
+      properties:
+        id: { type: string, examples: [take_tablet, drink_water, walk, prayer, bp_check, bedtime] }
+        title: { type: string }
+        spoken_template: { type: string }
+        icon: { type: string }
+        default_priority: { $ref: '#/components/schemas/Priority' }
+    ReminderAlert:
+      type: object
+      description: An active alert as shown on the reminder_alert screen.
+      required: [reminder_id, member, title, priority, attempt, max_attempts, text, lang, status]
+      properties:
+        reminder_id: { type: integer }
+        member:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: integer }
+            name: { type: string }
+            photo_url: { type: [string, 'null'] }
+        title: { type: string }
+        priority: { $ref: '#/components/schemas/Priority' }
+        attempt: { type: integer, minimum: 1 }
+        max_attempts: { type: integer, minimum: 1 }
+        text: { type: string, description: Rendered spoken text }
+        lang: { $ref: '#/components/schemas/Language' }
+        status: { type: string, enum: [active, missed] }
+        can_snooze: { type: boolean }
+    SnoozeRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id]
+      properties:
+        request_id: { type: string, format: uuid }
+        minutes: { type: integer, minimum: 1, maximum: 240 }
+        source: { type: string, enum: [touch, button, voice, admin], default: touch }
+    AckRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        request_id: { type: string, format: uuid }
+        source: { type: string, enum: [touch, button, voice, admin], default: touch }
+        confirm: { type: boolean, default: false, description: Required true for touch Done on a critical reminder }
+
+    # ------------------------------------------------ night
+    NightSettings:
+      type: object
+      description: REQ §6 night_settings (single row).
+      additionalProperties: false
+      required: [enabled, start_time, end_time, photo_brightness, clock_color, dnd_enabled, default_snooze_minutes, max_snooze_count]
+      properties:
+        enabled: { type: boolean }
+        start_time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$', default: '22:00' }
+        end_time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$', default: '06:00' }
+        photo_brightness: { type: number, minimum: 0.10, maximum: 0.25, default: 0.20 }
+        clock_color: { type: string, pattern: '^#[0-9A-Fa-f]{6}$', default: '#FFB000' }
+        dnd_enabled: { type: boolean, default: true }
+        default_snooze_minutes: { type: integer, minimum: 1, maximum: 120, default: 10 }
+        max_snooze_count: { type: integer, minimum: 0, maximum: 20, default: 3 }
+    NightState:
+      type: object
+      required: [active, brightness, display_on, settings]
+      properties:
+        active: { type: boolean }
+        brightness: { type: number, minimum: 0, maximum: 1 }
+        phase: { type: string, enum: [day, night, brightening] }
+        display_on: { type: boolean }
+        next_reminder: { oneOf: [ { $ref: '#/components/schemas/Reminder' }, { type: 'null' } ] }
+        settings: { $ref: '#/components/schemas/NightSettings' }
+
+    # ------------------------------------------------ photos
+    PhotoStatus:
+      type: string
+      enum: [pending, ready, rejected, error]
+    Photo:
+      type: object
+      description: REQ §6 photos (file paths are never exposed; URLs are ID-based).
+      required: [id, source, width, height, orientation, status, hidden, urls]
+      properties:
+        id: { type: integer }
+        source: { type: string, enum: [local, usb, upload, google] }
+        album_id: { type: [string, 'null'] }
+        width: { type: integer }
+        height: { type: integer }
+        orientation: { $ref: '#/components/schemas/Orientation' }
+        taken_at: { type: [string, 'null'], format: date-time }
+        people: { type: array, items: { type: string } }
+        caption: { type: [string, 'null'] }
+        face_focus: { type: [object, 'null'], description: 'Parsed face_focus_json: faces[], focus_point, crops' }
+        status: { $ref: '#/components/schemas/PhotoStatus' }
+        hidden: { type: boolean }
+        urls:
+          type: object
+          description: 'Server-built URLs of the form /media/photos/{id}/{variant}?h=<content hash>. Clients never build them.'
+          required: [screen, thumb, blur]
+          properties:
+            screen: { type: string }
+            thumb: { type: string }
+            blur: { type: string }
+            focus_landscape: { type: [string, 'null'] }
+            focus_portrait: { type: [string, 'null'] }
+    PhotoPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/Photo' } }
+    PhotoPlaylist:
+      type: object
+      required: [items, generated_at, reason]
+      properties:
+        generated_at: { type: string, format: date-time }
+        reason: { type: string, enum: [normal, birthday, festival, category] }
+        items:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            required: [photo_id, image_url, background_url, fit]
+            properties:
+              photo_id: { type: integer }
+              image_url: { type: string }
+              background_url: { type: string }
+              fit: { type: string, enum: [contain_blur, smart_crop] }
+    FocusPoint:
+      type: object
+      additionalProperties: false
+      required: [x, y]
+      properties:
+        x: { type: number, minimum: 0, maximum: 1 }
+        y: { type: number, minimum: 0, maximum: 1 }
+    Overlay:
+      type: object
+      required: [greetings, todays_reminders]
+      properties:
+        greetings:
+          type: array
+          items:
+            type: object
+            required: [kind, text]
+            properties:
+              kind: { type: string, enum: [birthday, festival, anniversary] }
+              text: { type: string }
+              member_id: { type: [integer, 'null'] }
+        quote: { type: [string, 'null'] }
+        todays_reminders:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/Reminder' }
+        weather:
+          type: 'null'
+          description: Always null until integration C6 (weather) is approved and enabled.
+
+    # ------------------------------------------------ assistant
+    QuestionRequest:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 500 }
+        lang: { $ref: '#/components/schemas/Language' }
+        member_id: { type: [integer, 'null'], description: 'Selected member (speech style only). The adult LLM profile needs an admin session or PIN-confirmed selection (SEC-28, PRD A-23); otherwise child_safe. Reverts to child_safe after the interaction or 5 min. child_safe/elder questions are never sent to a cloud provider (A-23).' }
+    LlmProvider:
+      type: string
+      enum: [ollama, claude]
+      description: claude is accepted only after C8 is approved and its adapter exists.
+    LlmQuota:
+      type: object
+      additionalProperties: false
+      required: [provider, enabled, daily_requests, monthly_requests]
+      properties:
+        provider: { $ref: '#/components/schemas/LlmProvider' }
+        enabled: { type: boolean }
+        daily_requests: { type: [integer, 'null'], minimum: 0, description: 'null = unlimited (ollama only)' }
+        monthly_requests: { type: [integer, 'null'], minimum: 0 }
+        monthly_tokens: { type: [integer, 'null'], minimum: 0 }
+    LlmUsageReport:
+      type: object
+      required: [month, rows, totals]
+      properties:
+        month: { type: string, pattern: '^\d{4}-\d{2}$' }
+        rows:
+          type: array
+          maxItems: 62
+          items:
+            type: object
+            description: REQ §6 llm_usage row.
+            required: [date, provider, requests, tokens]
+            properties:
+              date: { type: string, format: date }
+              provider: { $ref: '#/components/schemas/LlmProvider' }
+              requests: { type: integer }
+              tokens: { type: integer }
+        totals:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              requests: { type: integer }
+              tokens: { type: integer }
+
+    # ------------------------------------------------ quiz
+    QuizQuestion:
+      type: object
+      description: REQ §6 quiz_questions.
+      required: [id, language, difficulty, category, question, options, answer]
+      properties:
+        id: { type: integer }
+        language: { $ref: '#/components/schemas/Language' }
+        difficulty: { type: string, enum: [easy, medium, hard] }
+        category: { type: string, maxLength: 64 }
+        question: { type: string, maxLength: 500 }
+        options: { type: array, minItems: 0, maxItems: 10, items: { type: string, maxLength: 200 } }
+        answer: { type: string, maxLength: 200 }
+        review: { type: string, enum: [approved, pending] }
+    QuizQuestionWrite:
+      type: object
+      additionalProperties: false
+      required: [language, difficulty, category, question, answer]
+      properties:
+        language: { $ref: '#/components/schemas/Language' }
+        difficulty: { type: string, enum: [easy, medium, hard] }
+        category: { type: string, maxLength: 64 }
+        question: { type: string, minLength: 1, maxLength: 500 }
+        options: { type: array, maxItems: 10, items: { type: string, maxLength: 200 } }
+        answer: { type: string, minLength: 1, maxLength: 200 }
+    QuizQuestionPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/QuizQuestion' } }
+    QuizSchedule:
+      type: object
+      description: REQ §6 quiz_schedules.
+      required: [id, member_id, time, categories, active]
+      properties:
+        id: { type: integer }
+        member_id: { type: integer }
+        time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$' }
+        categories: { type: array, maxItems: 20, items: { type: string, maxLength: 64 } }
+        active: { type: boolean }
+    QuizScheduleWrite:
+      type: object
+      additionalProperties: false
+      required: [member_id, time]
+      properties:
+        member_id: { type: integer, minimum: 1 }
+        time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$' }
+        categories: { type: array, maxItems: 20, items: { type: string, maxLength: 64 } }
+        active: { type: boolean, default: true }
+    QuizSchedulePage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/QuizSchedule' } }
+    QuizPrompt:
+      type: object
+      required: [session_id, member_id, question, options, lang, expires_at]
+      properties:
+        session_id: { type: string }
+        member_id: { type: integer }
+        question: { type: string }
+        options: { type: array, items: { type: string } }
+        lang: { $ref: '#/components/schemas/Language' }
+        category: { type: string }
+        expires_at: { type: string, format: date-time }
+    QuizResult:
+      type: object
+      required: [correct, correct_answer, streak, reaction]
+      properties:
+        correct: { type: boolean }
+        correct_answer: { type: string }
+        streak: { type: integer, minimum: 0 }
+        reaction: { type: string, description: Animation/variant key for the UI }
+    LeaderboardEntry:
+      type: object
+      required: [member_id, name, correct, answered, streak, rank]
+      properties:
+        member_id: { type: integer }
+        name: { type: string }
+        correct: { type: integer }
+        answered: { type: integer }
+        streak: { type: integer }
+        rank: { type: integer }
+
+    # ------------------------------------------------ media
+    MediaType:
+      type: string
+      enum: [video, music, playlist]
+    MediaItem:
+      type: object
+      description: REQ §6 media_items.
+      required: [id, type, title, source, ref, approved]
+      properties:
+        id: { type: integer }
+        type: { $ref: '#/components/schemas/MediaType' }
+        title: { type: string, maxLength: 200 }
+        source: { type: string, enum: [local, youtube, spotify, ytmusic], description: 'Only local until C3/C4/C5 approved.' }
+        ref: { type: string, maxLength: 500, description: 'local: library-relative id (never an absolute path)' }
+        category: { type: [string, 'null'], maxLength: 64 }
+        language: { oneOf: [ { $ref: '#/components/schemas/Language' }, { type: 'null' } ] }
+        approved: { type: boolean }
+    MediaItemWrite:
+      type: object
+      additionalProperties: false
+      required: [type, title, source, ref]
+      properties:
+        type: { $ref: '#/components/schemas/MediaType' }
+        title: { type: string, minLength: 1, maxLength: 200 }
+        source: { type: string, enum: [local, youtube, spotify, ytmusic] }
+        ref: { type: string, minLength: 1, maxLength: 500 }
+        category: { type: [string, 'null'], maxLength: 64 }
+        language: { oneOf: [ { $ref: '#/components/schemas/Language' }, { type: 'null' } ] }
+        approved: { type: boolean, default: true }
+    MediaItemPage:
+      allOf:
+        - $ref: '#/components/schemas/PageMeta'
+        - type: object
+          required: [items]
+          properties:
+            items: { type: array, items: { $ref: '#/components/schemas/MediaItem' } }
+    PlaybackState:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [stopped, playing, paused] }
+        media_item: { oneOf: [ { $ref: '#/components/schemas/MediaItem' }, { type: 'null' } ] }
+        stream_url: { type: [string, 'null'] }
+        volume: { type: integer, minimum: 0, maximum: 100 }
+
+    # ------------------------------------------------ admin
+    Pin:
+      type: string
+      description: 6 to 8 digits (SEC-09). Trivial PINs are rejected server-side.
+      pattern: '^\d{6,8}$'
+      writeOnly: true
+    PinRequest:
+      type: object
+      additionalProperties: false
+      required: [pin]
+      properties:
+        pin: { $ref: '#/components/schemas/Pin' }
+    AdminSessionStatus:
+      type: object
+      required: [authenticated, pin_set]
+      properties:
+        authenticated: { type: boolean }
+        pin_set: { type: boolean }
+        expires_at: { type: [string, 'null'], format: date-time }
+        locked_until: { type: [string, 'null'], format: date-time }
+        step_up_until: { type: [string, 'null'], format: date-time }
+        failed_attempts_since_last_login: { type: integer, minimum: 0, description: Shown on admin home after login (SEC-10) }
+    Backup:
+      type: object
+      required: [id, created_at, size_bytes, target]
+      properties:
+        id: { type: string }
+        created_at: { type: string, format: date-time }
+        size_bytes: { type: integer }
+        target: { type: string, enum: [local, usb] }
+
+    # ------------------------------------------------ WebSocket (ADR-005); semantics in websocket-events.md
+    WsEnvelope:
+      type: object
+      description: Every frame on /ws and /internal/voice.
+      required: [v, type, id, ts, payload]
+      properties:
+        v: { type: integer, const: 1 }
+        type: { type: string, pattern: '^[a-z_]+\.[a-z_.]+$|^(ping|pong|hello)$' }
+        id: { type: string, description: ULID }
+        seq: { type: integer, minimum: 0, description: 'Server → client only; per boot, monotonic' }
+        boot_id: { type: string, description: 'Server → client only' }
+        ts: { type: string, format: date-time }
+        correlation_id: { type: [string, 'null'] }
+        payload: { type: object }
+    WsHello:
+      type: object
+      additionalProperties: false
+      required: [client]
+      properties:
+        client: { type: string, enum: [kiosk, admin] }
+        last_boot_id: { type: [string, 'null'] }
+        last_seq: { type: [integer, 'null'] }
+    WsUiActivity:
+      type: object
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [touch, key] }
+    WsUiMedia:
+      type: object
+      additionalProperties: false
+      required: [playing]
+      properties:
+        playing: { type: boolean }
+        media_item_id: { type: [integer, 'null'] }
+    WsModeChanged:
+      type: object
+      required: [mode, previous, reason, stack]
+      properties:
+        mode: { $ref: '#/components/schemas/Mode' }
+        previous: { $ref: '#/components/schemas/Mode' }
+        reason: { type: string, enum: [touch, voice, button, api, admin, admin_session_ended, inactivity, night_schedule, reminder, resolved, quiz_schedule, startup] }
+        stack: { type: array, items: { $ref: '#/components/schemas/Mode' } }
+    WsSettingsChanged:
+      type: object
+      required: [keys, settings_version]
+      properties:
+        keys: { type: array, items: { type: string } }
+        settings_version: { type: integer }
+    WsSystemNotice:
+      type: object
+      required: [level, code]
+      properties:
+        level: { type: string, enum: [info, warning, error] }
+        code: { type: string, examples: [clock_unsynced, config_rejected, voice_unavailable, llm_quota_exhausted] }
+        params: { type: object, additionalProperties: true }
+    WsHealthChanged:
+      type: object
+      required: [subsystem, status]
+      properties:
+        subsystem: { type: string }
+        status: { $ref: '#/components/schemas/SubsystemStatus' }
+    WsButtonPressed:
+      type: object
+      required: [button, press, ts]
+      properties:
+        button: { $ref: '#/components/schemas/ButtonId' }
+        press: { $ref: '#/components/schemas/PressType' }
+        ts: { type: string, format: date-time }
+        source: { type: string, enum: [gpio, mock] }
+    WsPhotoCommand:
+      type: object
+      required: [action]
+      properties:
+        action: { type: string, enum: [next, previous, pause, resume, show] }
+        category: { type: [string, 'null'] }
+    WsReminderUpdated:
+      type: object
+      required: [reminder]
+      properties:
+        reminder: { $ref: '#/components/schemas/Reminder' }
+    WsSpeech:
+      type: object
+      required: [utterance_id, kind, priority]
+      properties:
+        utterance_id: { type: string }
+        kind: { type: string, enum: [reminder, prealert, reply, ambient, quiz, voice_message] }
+        priority: { type: string, enum: [P0, P1, P2, P3] }
+        interrupted: { type: boolean }
+    WsNightState:
+      type: object
+      required: [active, brightness, phase]
+      properties:
+        active: { type: boolean }
+        brightness: { type: number, minimum: 0, maximum: 1 }
+        phase: { type: string, enum: [day, night, brightening, dimming] }
+    WsDisplayState:
+      type: object
+      required: ['on']
+      properties:
+        'on': { type: boolean }
+        reason: { type: string, enum: [inactivity, pir, reminder, touch, schedule] }
+    WsVoiceState:
+      type: object
+      required: [state]
+      properties:
+        state: { $ref: '#/components/schemas/VoiceState' }
+        interaction_id: { type: [string, 'null'] }
+        text: { type: [string, 'null'], description: 'Heard text (kiosk only; never sent to admin clients)' }
+        lang: { oneOf: [ { $ref: '#/components/schemas/Language' }, { type: 'null' } ] }
+    WsAssistantAnswer:
+      type: object
+      required: [interaction_id, delta, done]
+      properties:
+        interaction_id: { type: string }
+        delta: { type: string }
+        done: { type: boolean }
+        lang: { $ref: '#/components/schemas/Language' }
+        provider: { type: string, enum: [local, ollama, claude] }
+    WsQuizResult:
+      allOf:
+        - $ref: '#/components/schemas/QuizResult'
+        - type: object
+          required: [session_id, member_id]
+          properties:
+            session_id: { type: string }
+            member_id: { type: integer }
+    WsMediaCommand:
+      type: object
+      required: [action]
+      properties:
+        action: { type: string, enum: [play, pause, resume, next, previous, stop, duck, unduck, volume] }
+        level: { type: integer, minimum: 0, maximum: 100 }
+    # voice.service <-> backend (/internal/voice)
+    VoiceWake:
+      type: object
+      required: [source]
+      properties:
+        source: { type: string, enum: [wakeword, button, ptt] }
+        score: { type: number }
+    VoiceHeard:
+      type: object
+      required: [interaction_id, text, lang, duration_ms]
+      properties:
+        interaction_id: { type: string }
+        text: { type: string, maxLength: 1000 }
+        lang: { $ref: '#/components/schemas/Language' }
+        lang_prob: { type: number, minimum: 0, maximum: 1 }
+        duration_ms: { type: integer }
+    VoiceError:
+      type: object
+      required: [code]
+      properties:
+        code: { type: string, enum: [no_speech, stt_failed, mic_error, lease_denied, timeout] }
+        interaction_id: { type: [string, 'null'] }
+    LeaseRequest:
+      type: object
+      required: [lease_id, kind]
+      properties:
+        lease_id: { type: string }
+        kind: { type: string, enum: [stt] }
+        timeout_ms: { type: integer, maximum: 30000 }
+    LeaseReply:
+      type: object
+      required: [lease_id]
+      properties:
+        lease_id: { type: string }
+        ttl_ms: { type: integer }
+        reason: { type: string }
+    CaptureStart:
+      type: object
+      required: [source]
+      properties:
+        source: { type: string, enum: [button, ptt, screen] }
+        lang_hint: { oneOf: [ { $ref: '#/components/schemas/Language' }, { type: 'null' } ] }
+
+x-websocket:
+  description: |
+    WebSocket channels (ADR-005). Full semantics, ordering and examples: websocket-events.md (same folder).
+    Every frame is a WsEnvelope; the table maps `type` → payload schema.
+  channels:
+    /ws:
+      auth: 'Host allow-list (else 400) + Origin in the configured constant allowed-origin set, never derived from Host (else 403; ADR-017, SEC-01). kiosk = loopback peer + query client=kiosk (a non-loopback peer sending client=kiosk gets 403); admin = adminSession cookie (kiosk admin from P3, phone from P11). Default deny: no other way in (SEC-02). Max 8 concurrent clients (9th refused with 403 ws.too_many_clients); ws_max_size 64 KB (SEC-18).'
+      x-phase: P1
+      x-stories: [US-004]
+      client_to_server:
+        hello: '#/components/schemas/WsHello'
+        pong: '{}'
+        ui.activity: '#/components/schemas/WsUiActivity'
+        ui.media: { schema: '#/components/schemas/WsUiMedia', phase: P8, note: 'kiosk reports embedded/local playback playing state' }
+      server_to_client:
+        state.snapshot: { schema: '#/components/schemas/StateSnapshot', phase: P1 }
+        ping: { schema: '{}', phase: P1 }
+        mode.changed: { schema: '#/components/schemas/WsModeChanged', phase: P1 }
+        settings.changed: { schema: '#/components/schemas/WsSettingsChanged', phase: P1 }
+        capabilities.changed: { schema: '#/components/schemas/Capabilities', phase: P1 }
+        system.notice: { schema: '#/components/schemas/WsSystemNotice', phase: P1 }
+        health.changed: { schema: '#/components/schemas/WsHealthChanged', phase: P1 }
+        button.pressed: { schema: '#/components/schemas/WsButtonPressed', phase: P1 }
+        photo.command: { schema: '#/components/schemas/WsPhotoCommand', phase: P2 }
+        photo.playlist.changed: { schema: '{reason: string}', phase: P2 }
+        reminder.prealert: { schema: '#/components/schemas/ReminderAlert', phase: P3 }
+        reminder.alert: { schema: '#/components/schemas/ReminderAlert', phase: P3 }
+        reminder.updated: { schema: '#/components/schemas/WsReminderUpdated', phase: P3 }
+        speech.started: { schema: '#/components/schemas/WsSpeech', phase: P3 }
+        speech.ended: { schema: '#/components/schemas/WsSpeech', phase: P3 }
+        night.state: { schema: '#/components/schemas/WsNightState', phase: P4 }
+        display.state: { schema: '#/components/schemas/WsDisplayState', phase: P4 }
+        mic.state: { schema: '#/components/schemas/MicState', phase: P5 }
+        voice.state: { schema: '#/components/schemas/WsVoiceState', phase: P5 }
+        assistant.answer: { schema: '#/components/schemas/WsAssistantAnswer', phase: P6 }
+        quiz.question: { schema: '#/components/schemas/QuizPrompt', phase: P7 }
+        quiz.result: { schema: '#/components/schemas/WsQuizResult', phase: P7 }
+        media.command: { schema: '#/components/schemas/WsMediaCommand', phase: P8 }
+        media.state: { schema: '#/components/schemas/PlaybackState', phase: P8 }
+    /internal/voice:
+      auth: 'loopback peer + Authorization: Bearer FC_INTERNAL_TOKEN (header only, constant-time compare, ≥ 256-bit) + NO Origin header; one active connection (a new valid one replaces the old, logged WARNING); frames ≤ 64 KB.'
+      x-phase: P1 (stub connect) / P5 (full)
+      x-stories: [US-007, US-040, US-041, US-048]
+      voice_to_backend:
+        hello: '{service: voice, version: string}'
+        voice.wake: '#/components/schemas/VoiceWake'
+        voice.listening: '{interaction_id: string}'
+        voice.heard: '#/components/schemas/VoiceHeard'
+        voice.error: '#/components/schemas/VoiceError'
+        mic.state: '#/components/schemas/MicState'
+        lease.request: '#/components/schemas/LeaseRequest'
+        lease.release: '#/components/schemas/LeaseReply'
+        pong: '{}'
+      backend_to_voice:
+        capture.start: '#/components/schemas/CaptureStart'
+        capture.cancel: '{interaction_id?: string}'
+        mute.set: '{muted: boolean}  # muted = audio input stream closed (SEC-35b)'
+        media.playing: '{playing: boolean}  # wake word suppressed while device media plays (SEC-35d); P5'
+        speech.started: '#/components/schemas/WsSpeech'
+        speech.ended: '#/components/schemas/WsSpeech'
+        lease.granted: '#/components/schemas/LeaseReply'
+        lease.denied: '#/components/schemas/LeaseReply'
+        lease.revoked: '#/components/schemas/LeaseReply'
+        ping: '{}'
+
+x-gated-integrations:
+  description: |
+    Cloud integrations need human approval before ANY endpoint is designed or built (idea.md #5, ADR-011).
+    None of them has a path in this contract. Each will be added by an ADR amendment after approval.
+  items:
+    - { id: C1, name: google_photos, x-status: requires-human-approval, stories: [US-075, US-076, US-077] }
+    - { id: C2, name: google_drive, x-status: requires-human-approval, stories: [US-078] }
+    - { id: C3, name: youtube, x-status: requires-human-approval, stories: [US-068] }
+    - { id: C4, name: spotify, x-status: requires-human-approval, stories: [US-071] }
+    - { id: C5, name: youtube_music, x-status: requires-human-approval, stories: [US-072] }
+    - { id: C6, name: weather, x-status: requires-human-approval, stories: [US-022] }
+    - { id: C7, name: cloud_tts, x-status: requires-human-approval, stories: [US-051] }
+    - { id: C8, name: claude, x-status: requires-human-approval, stories: [US-057] }

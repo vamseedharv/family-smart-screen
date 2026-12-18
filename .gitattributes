@@ -1,0 +1,33 @@
+# Normalise text to LF in the repo and the working tree, so ruff format and Prettier (both LF)
+# pass identically on Windows and Linux, and the Pi gets LF shell scripts and unit files.
+* text=auto eol=lf
+
+# Keep shell scripts LF so Git Bash can run the Claude Code hooks on Windows
+*.sh text eol=lf
+*.service text eol=lf
+*.timer text eol=lf
+*.conf text eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.onnx binary
+*.tflite binary
+*.wav binary
+*.mp3 binary
+*.db binary
+
+# Lockfiles: generated, review as a whole
+uv.lock linguist-generated=true -diff
+package-lock.json linguist-generated=true -diff
+frontend/src/api/schema.d.ts linguist-generated=true

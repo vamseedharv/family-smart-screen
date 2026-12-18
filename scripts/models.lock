@@ -1,0 +1,13 @@
+# Pinned binaries and models fetched by scripts/install.sh (ADR-025, SEC-30, SEC-31).
+# Format: name|version|url|sha256        (lines starting with # are ignored)
+# install.sh verifies the SHA-256 BEFORE extracting anything and aborts on a mismatch.
+# An entry whose sha256 is not 64 hex characters is treated as "not pinned yet": install.sh skips it
+# with a warning (or fails with --require-ollama). Do NOT paste a hash you did not verify yourself
+# against the publisher's release page.
+#
+# To pin Ollama (human + devops, once, then review in the PR):
+#   1. pick a release on https://github.com/ollama/ollama/releases and note the Linux arm64 asset
+#   2. download it on a trusted machine, compute `sha256sum`, compare with the release's published checksums
+#   3. put the https URL and the hash below
+# Whisper, openWakeWord, Piper voices, YuNet and Gemma entries are added in P5/P6/P10 with their stories.
+ollama|PENDING|PENDING|PENDING

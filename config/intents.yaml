@@ -1,0 +1,4 @@
+# Local intent phrase tables, EN/TA/TE (REQ section 7, ARCHITECTURE section 6.9).
+# File-only content (ADR-009). Owner: backend-engineer; phrases supplied and approved by product-owner.
+# Placeholder in the scaffold; populated from P5 (voice) onward.
+{}

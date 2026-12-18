@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Team Monitor</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --panel2: #1d212a; --line: #2a2f3a; --text: #e6e8ee; --muted: #8b93a7;
+    --working: #3fb950; --waiting: #f0883e; --idle: #6e7681; --done: #58a6ff; --ns: #3a3f4b; --danger: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px; border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+  header h1 { font-size: 17px; margin: 0; font-weight: 600; }
+  header .proj { color: var(--muted); }
+  .live { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); margin-left: auto; }
+  .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--working); animation: pulse 1.6s infinite; }
+  .live.off i { background: var(--danger); animation: none; }
+  @keyframes pulse { 50% { opacity: .3; } }
+  main { padding: 18px 22px 40px; display: grid; gap: 18px; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .stat b { display: block; font-size: 22px; font-weight: 600; }
+  .stat span { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .alert { background: #3a2410; border: 1px solid var(--waiting); color: #ffd8b5; padding: 10px 14px; border-radius: 10px; display: none; }
+  .alert.show { display: block; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0 0 10px; font-weight: 600; }
+  .agents { display: grid; grid-template-columns: repeat(auto-fill, minmax(255px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--role, var(--line)); border-radius: 10px; padding: 12px 14px; min-height: 118px; cursor: pointer; transition: border-color .2s; }
+  .card:hover, .card.sel { border-color: var(--role); }
+  .card.not-started { opacity: .45; }
+  .card .top { display: flex; align-items: center; gap: 8px; }
+  .card .name { font-weight: 600; }
+  .badge { margin-left: auto; font-size: 11px; padding: 2px 8px; border-radius: 99px; background: var(--panel2); color: var(--muted); display: inline-flex; gap: 5px; align-items: center; }
+  .badge i { width: 7px; height: 7px; border-radius: 50%; background: var(--idle); }
+  .badge.working i { background: var(--working); animation: pulse 1.2s infinite; } .badge.working { color: #b7f0c1; }
+  .badge.waiting i { background: var(--waiting); } .badge.waiting { color: #ffd8b5; }
+  .badge.done i { background: var(--done); }
+  .badge.not-started i { background: var(--ns); }
+  .card .kind { font-size: 11px; color: var(--muted); }
+  .card .now { margin: 8px 0 6px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: #c9d1d9; background: var(--panel2); padding: 6px 8px; border-radius: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .meta { font-size: 12px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }
+  .cols { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
+  @media (max-width: 1000px) { .cols { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .board { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .lane { background: var(--panel2); border-radius: 8px; padding: 8px; min-height: 120px; }
+  .lane h3 { font-size: 12px; margin: 2px 4px 8px; color: var(--muted); font-weight: 600; display: flex; justify-content: space-between; }
+  .task { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--role, var(--line)); border-radius: 6px; padding: 7px 9px; margin-bottom: 7px; font-size: 12.5px; }
+  .task .own { color: var(--muted); font-size: 11px; margin-top: 3px; }
+  .task.blocked { border-style: dashed; }
+  .feedbar { display: flex; gap: 8px; margin-bottom: 10px; align-items: center; }
+  select, button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 9px; font: inherit; font-size: 12.5px; }
+  button { cursor: pointer; }
+  .feed { max-height: 520px; overflow: auto; font-size: 12.5px; }
+  .ev { display: grid; grid-template-columns: 64px 140px 1fr; gap: 8px; padding: 5px 4px; border-bottom: 1px solid var(--line); }
+  .ev .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .ev .a { color: var(--role, var(--text)); font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ev .s { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ev .s em { font-style: normal; color: var(--muted); margin-right: 6px; }
+  .gates { display: flex; gap: 10px; flex-wrap: wrap; }
+  .gate { padding: 6px 10px; border-radius: 8px; background: var(--panel2); font-size: 12.5px; border: 1px solid var(--line); }
+  .gate.ok { border-color: var(--working); color: #b7f0c1; }
+  .empty { color: var(--muted); font-size: 13px; padding: 12px; }
+  code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Team Monitor</h1><span class="proj" id="proj"></span>
+  <span class="live" id="live"><i></i><span id="liveText">live</span></span>
+</header>
+<main>
+  <div class="alert" id="alert"></div>
+  <section class="stats" id="stats"></section>
+  <section>
+    <h2>Agents</h2>
+    <div class="agents" id="agents"></div>
+  </section>
+  <section class="cols">
+    <div class="panel">
+      <h2>Task board <span id="taskSrc" style="text-transform:none;letter-spacing:0;font-weight:400"></span></h2>
+      <div class="board" id="board"></div>
+    </div>
+    <div class="panel">
+      <h2>Activity feed</h2>
+      <div class="feedbar">
+        <select id="filter"><option value="">All agents</option></select>
+        <button id="pause">Pause</button>
+        <span id="feedCount" style="color:var(--muted);font-size:12px;margin-left:auto"></span>
+      </div>
+      <div class="feed" id="feed"></div>
+    </div>
+  </section>
+  <section class="panel">
+    <h2>Delivery gates &amp; quality</h2>
+    <div class="gates" id="gates"></div>
+  </section>
+</main>
+<script>
+const ROLE_COLORS = {
+  'lead': '#d2a8ff', 'product-owner': '#a371f7', 'solution-architect': '#58a6ff', 'backend-engineer': '#3fb950',
+  'frontend-engineer': '#39c5cf', 'qa-engineer': '#d29922', 'uat-specialist': '#f0883e', 'security-reviewer': '#f85149',
+  'devops-engineer': '#db61a2'
+};
+const color = (n) => ROLE_COLORS[n] || ROLE_COLORS[(n || '').split(' ')[0]] || '#8b93a7';
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const ago = (sec) => sec == null ? '' : sec < 60 ? `${sec}s ago` : sec < 3600 ? `${Math.round(sec / 60)}m ago` : `${Math.round(sec / 3600)}h ago`;
+const time = (ts) => new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+const LABEL = { working: 'working', waiting: 'needs you', idle: 'idle', done: 'done', 'not-started': 'not started' };
+let paused = false, filter = '', last = null;
+
+document.getElementById('pause').onclick = (e) => { paused = !paused; e.target.textContent = paused ? 'Resume' : 'Pause'; if (!paused && last) render(last); };
+document.getElementById('filter').onchange = (e) => { filter = e.target.value; if (last) renderFeed(last); highlight(); };
+
+function highlight() { document.querySelectorAll('.card').forEach((c) => c.classList.toggle('sel', c.dataset.name === filter)); }
+
+function renderFeed(s) {
+  const items = s.feed.filter((f) => !filter || f.agent === filter).filter((f) => f.event !== 'PostToolUse').slice(0, 250);
+  document.getElementById('feedCount').textContent = `${items.length} events`;
+  document.getElementById('feed').innerHTML = items.length ? items.map((f) => `
+    <div class="ev" style="--role:${color(f.agent)}">
+      <span class="t">${time(f.ts)}</span><span class="a" title="${esc(f.agent)}">${esc(f.agent)}</span>
+      <span class="s" title="${esc(f.summary)}"><em>${esc(f.tool || f.event)}</em>${esc(f.summary)}</span>
+    </div>`).join('') : '<div class="empty">No activity yet.</div>';
+}
+
+function render(s) {
+  document.getElementById('proj').textContent = `· ${s.project}` + (s.teams.length ? ` · team ${s.teams[s.teams.length - 1]}` : '');
+  const counts = { working: 0, waiting: 0, idle: 0 };
+  s.agents.forEach((a) => { if (counts[a.status] != null) counts[a.status]++; });
+  const done = s.tasks.filter((t) => t.status === 'completed').length;
+
+  const waiting = s.agents.filter((a) => a.status === 'waiting');
+  const alert = document.getElementById('alert');
+  alert.classList.toggle('show', waiting.length > 0 || !s.logFound);
+  alert.innerHTML = !s.logFound
+    ? 'No activity log yet. Start <code>claude</code> in this project; events appear here as soon as the team does anything.'
+    : `⚠ Waiting for you (permission or input): <b>${waiting.map((a) => esc(a.name)).join(', ')}</b>. Switch to the Claude Code terminal to respond.`;
+
+  document.getElementById('stats').innerHTML = [
+    ['Working now', counts.working], ['Needs you', counts.waiting], ['Idle', counts.idle],
+    ['Tasks done', `${done}/${s.tasks.length}`], ['Open bugs', s.bugs.open],
+    ['Gates approved', `${s.gates.filter((g) => /approved/i.test(g.status)).length}/${s.gates.length || 3}`]
+  ].map(([k, v]) => `<div class="stat"><b>${v}</b><span>${k}</span></div>`).join('');
+
+  document.getElementById('agents').innerHTML = s.agents.map((a) => `
+    <div class="card ${a.status}" data-name="${esc(a.name)}" style="--role:${color(a.name)}">
+      <div class="top"><span class="name">${esc(a.name)}</span>
+        <span class="badge ${a.status}"><i></i>${LABEL[a.status] || a.status}</span></div>
+      <div class="kind">${esc(a.kind)}${a.model ? ' · ' + esc(a.model) : ''}${a.ageSec != null ? ' · last seen ' + ago(a.ageSec) : ''}</div>
+      <div class="now" title="${esc(a.current)}">${a.current ? (a.tool ? '<b>' + esc(a.tool) + '</b> ' : '') + esc(a.current) : '<span style="color:var(--muted)">-</span>'}</div>
+      <div class="meta"><span>🔧 ${a.toolCount} actions</span><span>✅ ${a.tasksCompleted} tasks</span><span>✉ ${a.messages} msgs</span></div>
+    </div>`).join('');
+  document.querySelectorAll('.card').forEach((c) => c.onclick = () => {
+    filter = filter === c.dataset.name ? '' : c.dataset.name;
+    document.getElementById('filter').value = filter; renderFeed(s); highlight();
+  });
+
+  const sel = document.getElementById('filter');
+  const names = s.agents.filter((a) => a.status !== 'not-started').map((a) => a.name);
+  sel.innerHTML = '<option value="">All agents</option>' + names.map((n) => `<option ${n === filter ? 'selected' : ''}>${esc(n)}</option>`).join('');
+
+  document.getElementById('taskSrc').textContent = s.tasks.length ? `(from ${s.taskSource})` : '';
+  const lanes = [['pending', 'To do'], ['in_progress', 'In progress'], ['completed', 'Done']];
+  document.getElementById('board').innerHTML = lanes.map(([k, label]) => {
+    const ts = s.tasks.filter((t) => (t.status === k) || (k === 'pending' && !['in_progress', 'completed'].includes(t.status)));
+    return `<div class="lane"><h3><span>${label}</span><span>${ts.length}</span></h3>${ts.map((t) => `
+      <div class="task ${t.blockedBy && t.blockedBy.length && k === 'pending' ? 'blocked' : ''}" style="--role:${color(t.owner)}">
+        <div>#${esc(t.id)} ${esc(t.subject)}</div>
+        <div class="own">${t.owner ? '👤 ' + esc(t.owner) : 'unassigned'}${t.blockedBy && t.blockedBy.length && k === 'pending' ? ' · ⛔ blocked by ' + t.blockedBy.map(esc).join(', ') : ''}</div>
+      </div>`).join('') || '<div class="empty">-</div>'}</div>`;
+  }).join('');
+
+  const g = s.gates.length ? s.gates : [{ gate: 'Gate 1', status: 'Pending' }, { gate: 'Gate 2', status: 'Pending' }, { gate: 'Gate 3', status: 'Pending' }];
+  const sev = Object.entries(s.bugs.bySeverity).map(([k, v]) => `${k}: ${v}`).join(' · ');
+  document.getElementById('gates').innerHTML = g.map((x) => `<div class="gate ${/approved/i.test(x.status) ? 'ok' : ''}">${esc(x.gate)}: <b>${esc(x.status)}</b>${x.date ? ' (' + esc(x.date) + ')' : ''}</div>`).join('')
+    + `<div class="gate">Open bugs: <b>${s.bugs.open}</b>${sev ? ' (' + esc(sev) + ')' : ''}</div>`;
+
+  renderFeed(s); highlight();
+}
+
+async function tick() {
+  const live = document.getElementById('live');
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    last = await r.json();
+    live.classList.remove('off'); document.getElementById('liveText').textContent = 'live · ' + new Date().toLocaleTimeString();
+    if (!paused) render(last);
+  } catch {
+    live.classList.add('off'); document.getElementById('liveText').textContent = 'server stopped';
+  }
+}
+tick(); setInterval(tick, 2000);
+</script>
+</body>
+</html>

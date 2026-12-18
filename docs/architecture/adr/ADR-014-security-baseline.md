@@ -1,0 +1,76 @@
+# ADR-014: Security baseline: localhost by default, loopback-trusted kiosk, admin PIN sessions, encrypted tokens, no audio on disk
+Date: 2026-12-09 · Status: Proposed (pending Gate 1; **amended 2026-12-10, T6**, with the threat model v0.1.1) · Deciders: solution-architect, security-reviewer
+
+> **T6 note.** This ADR is now the umbrella for security. The detailed decisions taken after the threat model (`docs/security/THREAT-MODEL.md`) live in ADR-017..ADR-026; the statements below were updated where the threat model changed them. The SEC→ADR traceability table is in ARCHITECTURE §6.16.
+
+## Context
+REQ §5.11 and §8, plus idea.md #9, require:
+- an admin PIN;
+- LAN only, and never exposing ports to the internet;
+- Ollama on localhost;
+- `.env` with 600 perms;
+- OAuth tokens encrypted;
+- no audio retention;
+- a mic indicator.
+
+The PRD adds:
+- A-09: on-kiosk touch actions need no PIN (bounded by A-22 reminder rules).
+- A-16: the backend binds to 127.0.0.1 until P11, and LAN binding is enabled only once an admin PIN is set (US-011, US-079).
+- A-18: the phone upload page needs no PIN; **superseded if the human picks the upload code (H-SEC-2 = PRD Q19 option A, recommended)**.
+- A-22..A-25 (PRD v0.4): reminder safety rules, PIN-gated adult LLM profile, escalating shared lockout, upload types JPEG/PNG/WebP.
+- NFR-10: lockout after wrong attempts.
+
+The threat model (v0.1.1) found 0 Critical and 6 High design gaps (DF-01..DF-06), plus DF-07..DF-23, and defined controls SEC-01..SEC-41.
+
+## Options considered
+1. **Always bind to 127.0.0.1 and add a reverse proxy for LAN admin.** Cons: an extra daemon, and it collapses client identity to loopback (DF-11).
+2. **Loopback by default; opt-in LAN binding guarded by a PIN, an nftables allow-list and app-level checks; distinguish kiosk and admin callers; defend the browser boundary explicitly.** Pros: one process, defence in depth, matches A-16.
+3. **Full user accounts / OAuth.** Overkill for one household.
+
+## Decision
+Option 2.
+
+**Network** (details ADR-018):
+- The backend listens on `127.0.0.1:8000` by default (a literal IPv4). Startup refuses `0.0.0.0`, `::` and non-private addresses (SEC-04).
+- A LAN bind is honoured only from P11, only if an admin PIN exists, and only to a **specific** private IPv4 (or explicit ULA/link-local IPv6). Otherwise the backend logs a warning and stays on loopback.
+- nftables: default drop inbound for IPv4 **and IPv6**; from P11, tcp/8000 from RFC 1918, `fe80::/10` and `fd00::/8` only (SEC-05).
+- No UPnP/NAT-PMP. SSH off by default (pending H-SEC-9).
+- `/internal/voice` and Ollama (`OLLAMA_HOST=127.0.0.1:11434`, `OLLAMA_ORIGINS` unset) are always loopback only.
+
+**Request trust** (ADR-017): a Host allow-list and a **configured constant** Origin allow-list on every request and WS upgrade (DNS rebinding and CSWSH); JSON-only bodies (415); body, WS and connection limits; no proxy headers; **default-deny** route auth with an explicit `x-auth: public` marker and a startup-time route inventory; security headers; docs and dev routes off in production; trimmed public `/health`.
+
+**Callers** (default deny; each route declares exactly one scheme):
+| Scheme | Who | How |
+|---|---|---|
+| `kioskClient` | Kiosk Chromium | Loopback peer + `X-FC-Client: kiosk` + Host/Origin rules. On `/ws`: loopback + constant Origin + `?client=kiosk`. Not a secret. |
+| `mediaSameOrigin` | Kiosk `<img>`/`<video>` on `/media/*` only | Loopback + Host allow-list + `Sec-Fetch-Site: same-origin`/`none` + content-hash URL (ADR-020) |
+| `adminSession` | Kiosk Admin mode (P3), phone (P11) | 6–8 digit PIN (Argon2id over a peppered HMAC) → server-side session cookie `fc_admin` (HttpOnly, SameSite=Strict, IP-bound, 30 min idle / 12 h absolute); escalating shared lockout 5 → 15 → 60 min, 30/hour; step-up for sensitive actions (ADR-021) |
+| `uploadToken` | Phone upload page (P11) | One-time kiosk code → 15-min upload-only cookie (**pending H-SEC-2**; option B = public) (ADR-022) |
+| `internalToken` | voice.service | Loopback + `Authorization: Bearer` (≥ 256 bits, constant-time) + no `Origin` (ADR-002) |
+| `public` | Anyone who can reach the port | `GET /health` (`{status}` only for non-loopback), `GET`/`POST /admin/session`, static SPA, `POST /uploads/session` (P11) |
+
+**LAN transport** (ADR-021, Gate-P11): **pending human decision H-SEC-1**. Recommended: HTTPS on the LAN listener with a device-generated certificate and a fingerprint shown on the kiosk; alternative: cleartext with a recorded risk acceptance and compensations. *(Replaces the v0.1 statement "no HTTPS on the LAN".)*
+
+**Processes and secrets** (ADR-018):
+- Separate service users: `fc` (backend), `fc-voice` (voice; no access to the data dir or the backend env), `fc-kiosk` (Chromium; no sudo, no data), `ollama`, and from P2 `fc-decode` (socket-activated image decoder with no data, env or network access; DF-24, ADR-022). The layout is PRD Q29 (H-SEC-11). *(Replaces "services run as `fc`".)*
+- Secrets are generated by `install.sh`, split per service (voice gets only the internal token), `root:<svc>` 0640 (SEC-101), and placeholder or empty secrets are refused at startup.
+- `FC_SECRET_KEY` (Fernet via `MultiFernet`) encrypts OAuth tokens once C1/C4 is approved (SEC-24); it also derives the PIN pepper.
+- Secrets are `SecretStr`: never logged, never returned. gitleaks in CI.
+- systemd sandboxing on every unit and kernel-level egress deny (`IPAddressDeny`) on voice, ollama and (until an integration is approved) backend.
+
+**Kiosk** (ADR-019): dedicated user and compositor session with no keybinds or VT switching; Chromium managed policy (URL allow-list, no DevTools, no downloads, no mic/camera, no telemetry); forbidden flags checked in CI; embed sandbox when approved.
+
+**Content and data safety**: reminder rules and the intent privilege ceiling (ADR-023); LLM content safety (ADR-024); isolated image decoding and no client paths (ADR-022); `/media` never public (ADR-020); encrypted backups and validated restore (ADR-026); signed updates and dependency audits (ADR-025).
+
+**Audio privacy** (ADR-002 amendment, SEC-35):
+- Mic audio exists only in memory in `voice.service`, which has no writable path, no core dumps and no network.
+- Mute closes the stream; the mic closes within 5 s when the backend stops.
+- A persistent mic indicator, plus "Listening" and "Muted" states.
+- Transcripts are not persisted, not sent to admin clients, and logged only at DEBUG with an explicit flag refused in prod.
+
+**Logging hygiene** (SEC-22): JSON formatter; never log PINs, session ids, tokens or `.env` values; never at INFO+ transcripts, prompts, answers, reminder titles or spoken text, or member names with medication; audit events at INFO (logins, settings keys, integrations, backups, upload approvals, reminder acknowledgements by id and source).
+
+## Consequences
+- Phases P1–P10 are not reachable from the LAN at all, which is the smallest possible attack surface; the browser boundary is defended even on loopback.
+- The setup is auditable: `ss -tlnp`, `systemd-analyze security`, file modes, the route inventory test and the Host/Origin tests.
+- Open human decisions (H-SEC-1, -2, -5..-9) are designed for the recommended option with the alternative kept viable; see ARCHITECTURE §6.16.

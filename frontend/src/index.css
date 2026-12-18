@@ -1,0 +1,12 @@
+@import 'tailwindcss';
+
+/*
+ * US-003 / U-4: no mouse cursor anywhere on the kiosk. `cursor` is inherited, but the user-agent
+ * stylesheet sets cursor on <button> (and Tailwind preflight resets it to `default`), so a rule on the
+ * root alone is not enough. This unlayered rule beats both and covers every current and future element.
+ */
+*,
+*::before,
+*::after {
+  cursor: none !important;
+}

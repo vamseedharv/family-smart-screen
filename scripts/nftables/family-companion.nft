@@ -1,0 +1,50 @@
+#!/usr/sbin/nft -f
+# Host firewall for the Family Companion device (ADR-018, SEC-05, DF-06).
+# Installed to /etc/family-companion/nftables.nft and included from /etc/nftables.conf by
+# scripts/install.sh. Loading it twice is safe (the table is flushed and rebuilt atomically).
+#
+# P1 policy: inbound default DROP for IPv4 AND IPv6 (one `inet` table covers both).
+# Only loopback, replies to our own traffic, and the minimum link plumbing are accepted.
+# 8000 and 11434 are additionally dropped explicitly as documentation and defence in depth.
+# NOT done here (by design): no SSH rule (SSH is disabled, Q24), no mDNS (not advertised in P1).
+#
+# From P11 (US-079, once an admin PIN is set) a reviewed change adds, in `input`:
+#   ip  saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport 8000 accept
+#   ip6 saddr { fe80::/10, fd00::/8 } tcp dport 8000 accept
+# before the explicit drop. All other inbound IPv6 stays dropped.
+
+add table inet fc_filter
+flush table inet fc_filter
+
+table inet fc_filter {
+  chain input {
+    type filter hook input priority filter; policy drop;
+
+    iifname "lo" accept
+    ct state invalid drop
+    ct state established,related accept
+
+    # ICMPv6 is required for IPv6 to work at all (neighbour discovery, path MTU).
+    meta l4proto ipv6-icmp icmpv6 type {
+      destination-unreachable, packet-too-big, time-exceeded, parameter-problem,
+      nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert
+    } accept
+    ip protocol icmp icmp type { destination-unreachable, time-exceeded } accept
+
+    # DHCP replies can arrive before conntrack knows the flow.
+    udp sport 67 udp dport 68 accept
+    udp sport 547 udp dport 546 accept
+
+    tcp dport { 8000, 11434 } counter drop
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+  }
+
+  # Outbound is left open at the host level; per-service egress is denied by systemd
+  # IPAddressDeny (voice, ollama, kiosk, backend) and by OutboundHttp. apt needs it at install time.
+  chain output {
+    type filter hook output priority filter; policy accept;
+  }
+}

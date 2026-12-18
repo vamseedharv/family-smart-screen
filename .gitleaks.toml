@@ -1,0 +1,12 @@
+# gitleaks configuration (SEC-32). Extends the default ruleset; allow-list entries need a reason and a reviewer.
+title = "family-companion"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Reviewed false positives only"
+paths = [
+  # The pinned PyPI wheel hashes are not secrets.
+  '''scripts/requirements-uv\.txt''',
+]

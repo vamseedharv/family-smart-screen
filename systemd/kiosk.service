@@ -1,0 +1,65 @@
+# Kiosk session: labwc (Wayland compositor) + Chromium as the unprivileged user `fc-kiosk`
+# (ADR-019, SEC-26). NOT the Pi OS first user, no sudo, no access to the data dir or env files.
+# scripts/kiosk.sh is the compositor's session command: when Chromium exits, labwc exits and
+# systemd restarts the whole session (US-008: back within 15 s).
+# Maintenance without SSH: edit cmdline.txt on the boot partition from a PC and append
+# `systemd.unit=multi-user.target` (kiosk is WantedBy=graphical.target and is then not started).
+[Unit]
+Description=Family Companion kiosk (labwc + Chromium)
+Documentation=file:///opt/family-companion/app/docs/architecture/adr/ADR-019-kiosk-lockdown.md
+After=systemd-user-sessions.service plymouth-quit-wait.service backend.service
+Wants=backend.service
+# Take over tty1 from the login prompt; no other getty is spawned (logind NAutoVTs=0).
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+User=fc-kiosk
+Group=fc-kiosk
+PAMName=login
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+WorkingDirectory=/var/lib/fc-kiosk
+Environment=XDG_SESSION_TYPE=wayland
+# labwc config dir has NO keybinds and no menus (ADR-019). -S: the compositor exits with the command.
+ExecStart=/usr/bin/labwc -C /etc/family-companion-kiosk/labwc -S /opt/family-companion/app/scripts/kiosk.sh
+
+# --- Sandbox (ADR-018/019). Chromium needs user namespaces (its own sandbox) and JIT, so
+# RestrictNamespaces, MemoryDenyWriteExecute and SystemCallFilter are intentionally NOT set here.
+NoNewPrivileges=yes
+ProtectSystem=strict
+# /run/user/<uid> (Wayland socket) is created by pam_systemd; /var/lib/fc-kiosk holds the profile.
+ReadWritePaths=/var/lib/fc-kiosk /run/user
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=-/var/lib/family-companion -/etc/family-companion
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RemoveIPC=yes
+UMask=0077
+# Chromium only ever talks to 127.0.0.1 (managed policy allow-list). Embeds (P8, if approved) would
+# widen both the policy and this line through a documented drop-in.
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=graphical.target
